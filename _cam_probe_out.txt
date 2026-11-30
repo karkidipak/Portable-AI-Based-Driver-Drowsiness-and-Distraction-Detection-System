@@ -1,0 +1,3 @@
+MSMF -> opened, successful_reads=0/25 first_ok_at=None mean=None
+DSHOW -> not opened
+ANY -> opened, successful_reads=0/25 first_ok_at=None mean=None

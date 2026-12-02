@@ -1,17 +1,17 @@
-"""WebSocket registry for pushing warning events to connected dashboards.
-
-The detection worker runs in a plain thread, so events are handed back to the
-asyncio loop with run_coroutine_threadsafe.
-"""
+"""Send detection events to connected Flutter clients and emergency contact."""
 
 import asyncio
 import json
 import threading
 from datetime import datetime, timezone
 
+from . import notifications
+
 _connections = set()
 _loop = None
 _lock = threading.Lock()
+_latest_event = None
+_latest_lock = threading.Lock()
 
 
 def bind_loop(loop):
@@ -19,14 +19,14 @@ def bind_loop(loop):
     _loop = loop
 
 
-def register(websocket):
+def register(ws):
     with _lock:
-        _connections.add(websocket)
+        _connections.add(ws)
 
 
-def unregister(websocket):
+def unregister(ws):
     with _lock:
-        _connections.discard(websocket)
+        _connections.discard(ws)
 
 
 def connection_count():
@@ -34,25 +34,62 @@ def connection_count():
         return len(_connections)
 
 
-def _snapshot():
-    with _lock:
-        return list(_connections)
+def get_latest_event():
+    with _latest_lock:
+        return None if _latest_event is None else dict(_latest_event)
+
+
+def clear_latest_event():
+    global _latest_event
+    with _latest_lock:
+        _latest_event = None
 
 
 def broadcast(event):
-    """Fan an event out to every dashboard. Safe to call from any thread."""
+    payload = dict(event)
+    timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    payload.setdefault("timestamp", timestamp)
+
+    if (
+        payload.get("type") == "detection_confirmed"
+        and payload.get("confirmed") is True
+        and payload.get("event") == "Drowsiness"
+    ):
+        notifications.handle_detection_event(payload)
+
+    if payload.get("event") == "Drowsiness" and payload.get("type") in (
+        "detection_alert",
+        "detection_confirmed",
+    ):
+        global _latest_event
+        with _latest_lock:
+            _latest_event = dict(payload)
+
+    print(
+        "[EVENT] " + str(payload.get("type")) + " "
+        + str(payload.get("event")) + " duration="
+        + str(payload.get("duration")),
+        flush=True,
+    )
+
     if _loop is None:
         return
-    payload = dict(event)
-    payload.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
-    message = json.dumps(payload)
 
-    dead = []
-    for websocket in _snapshot():
+    with _lock:
+        clients = list(_connections)
+
+    for ws in clients:
         try:
-            asyncio.run_coroutine_threadsafe(websocket.send_text(message), _loop)
-        except Exception:
-            dead.append(websocket)
+            future = asyncio.run_coroutine_threadsafe(ws.send_text(json.dumps(payload)), _loop)
 
-    for websocket in dead:
-        unregister(websocket)
+            def remove_failed_client(completed, client=ws):
+                try:
+                    completed.result()
+                except Exception:
+                    with _lock:
+                        _connections.discard(client)
+
+            future.add_done_callback(remove_failed_client)
+        except Exception:
+            with _lock:
+                _connections.discard(ws)

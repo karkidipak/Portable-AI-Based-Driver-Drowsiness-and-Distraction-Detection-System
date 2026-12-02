@@ -4,3 +4,6 @@ numpy
 scikit-learn
 ultralytics
 pyserial
+fastapi
+uvicorn[standard]
+python-dotenv

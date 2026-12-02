@@ -50,7 +50,7 @@ MUTED = (150, 165, 180)
 # DroidCam exposes the phone camera as an MJPEG HTTP endpoint on port 4747.
 DROIDCAM_PORT = 4747
 DROIDCAM_VIDEO_PATH = "/video"
-DEFAULT_DROIDCAM_HOST = "192.168.137.2"
+DEFAULT_DROIDCAM_HOST = "192.168.137.252"
 
 # Local camera indexes are probed in this order when no explicit source is set.
 WEBCAM_INDEXES = (0, 1, 2)

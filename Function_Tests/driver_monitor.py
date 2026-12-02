@@ -298,11 +298,12 @@ def open_camera(source):
     except (TypeError, ValueError):
         camera_index = source
 
+    # DirectShow first: Media Foundation often "opens" a webcam but returns empty frames.
     backends = [
-        ("FFmpeg", cv2.CAP_FFMPEG),
-        ("Media Foundation", cv2.CAP_MSMF),
         ("DirectShow", cv2.CAP_DSHOW),
-        ("Default", None)
+        ("Media Foundation", cv2.CAP_MSMF),
+        ("Default", None),
+        ("FFmpeg", cv2.CAP_FFMPEG),
     ]
 
     for name, backend in backends:
@@ -315,8 +316,18 @@ def open_camera(source):
                 else cv2.VideoCapture(camera_index, backend)
             )
             if camera.isOpened():
-                log(f"[INFO] Camera opened using {name}.")
-                return camera
+                # isOpened() can be True even when no frame ever arrives, so prove it.
+                got_frame = False
+                for _ in range(20):
+                    ok, frame = camera.read()
+                    if ok and frame is not None:
+                        got_frame = True
+                        break
+                    time.sleep(0.1)
+                if got_frame:
+                    log(f"[INFO] Camera opened using {name} and delivers frames.")
+                    return camera
+                log(f"[WARNING] {name} opened the camera but sent no frames. Trying next backend...")
         except cv2.error as exc:
             log(f"[WARNING] Camera backend error: {exc}")
 

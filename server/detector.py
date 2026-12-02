@@ -48,6 +48,8 @@ class DriverDetector:
         self._last_drowsy_emit = 0.0
         self._last_yawn_emit = 0.0
         self._last_distraction_emit = 0.0
+        self._drowsy_alert_sent = False
+        self._drowsy_confirmed_sent = False
 
     # -- lifecycle ------------------------------------------------------
     def load(self):
@@ -107,6 +109,7 @@ class DriverDetector:
             ]
             self._analyse_face(points, width, height, result)
         else:
+            self._reset_drowsy_episode()
             self._eyes_closed_since = None
             self._mouth_open_since = None
             self._look_away_since = None
@@ -125,6 +128,7 @@ class DriverDetector:
         ratio = geometry.eye_ratio(points)
         if ratio >= config.EYE_THRESHOLD:
             self._eyes_closed_since = None
+            self._reset_drowsy_episode()
             result.eye_status = f"OPEN {ratio:.2f}"
             return
 
@@ -133,21 +137,36 @@ class DriverDetector:
         closed_for = now - self._eyes_closed_since
         result.eye_status = f"CLOSED {closed_for:.1f}s"
 
-        if closed_for < config.EYE_CLOSED_SECONDS:
-            return
+        if closed_for >= config.EYE_CLOSED_SECONDS:
+            result.alerts.append("POSSIBLE DROWSINESS")
 
-        result.alerts.append("POSSIBLE DROWSINESS")
-        if closed_for >= config.DROWSY_EVENT_DURATION and self._cooldown_passed(
-            self._last_drowsy_emit, now
-        ):
-            self._last_drowsy_emit = now
-            result.events.append(
-                {
-                    "event": "Drowsiness",
-                    "duration": round(closed_for, 1),
-                    "details": f"Sustained eye closure for {closed_for:.1f}s",
-                }
-            )
+            if not self._drowsy_alert_sent:
+                self._drowsy_alert_sent = True
+                result.events.append(
+                    {
+                        "type": "detection_alert",
+                        "event": "Drowsiness",
+                        "status": "active",
+                        "confirmed": False,
+                        "duration": round(closed_for, 1),
+                        "details": "Possible drowsiness detected",
+                    }
+                )
+
+        if closed_for >= config.DROWSY_EVENT_DURATION:
+            if not self._drowsy_confirmed_sent:
+                self._drowsy_confirmed_sent = True
+                self._last_drowsy_emit = now
+                result.events.append(
+                    {
+                        "type": "detection_confirmed",
+                        "event": "Drowsiness",
+                        "status": "confirmed",
+                        "confirmed": True,
+                        "duration": round(closed_for, 1),
+                        "details": "Sustained eye closure",
+                    }
+                )
 
     def _analyse_mouth(self, points, now, result):
         ratio = geometry.mouth_ratio(points)
@@ -263,3 +282,8 @@ class DriverDetector:
     @staticmethod
     def _cooldown_passed(last_emit, now):
         return (now - last_emit) > config.EVENT_COOLDOWN_SECONDS
+
+    def _reset_drowsy_episode(self):
+        """Reset the drowsiness detection state."""
+        self._drowsy_alert_sent = False
+        self._drowsy_confirmed_sent = False

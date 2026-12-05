@@ -1,114 +1,85 @@
-# Portable AI-Based Driver Drowsiness and Distraction Detection System
+# Driver Drowsiness and Distraction Detection
 
-## Current prototype
+This project is organized into two applications:
 
-This repository now includes a laptop/phone-camera software prototype. It is intended for development and demonstration only, not as a certified driver safety device.
+- `backend/` contains the FastAPI service, camera/AI pipeline, MediaPipe and YOLO models, tests, and persistent event history.
+- `flutter_app/` contains the Flutter dashboard and Android application.
 
-### Detection features
-- Facial landmarks using MediaPipe Face Mesh
-- Eye Aspect Ratio (EAR) and sustained eye closure warning
-- Mouth opening ratio and sustained yawning warning (heuristic)
-- Approximate head pose using OpenCV solvePnP
-- Optional cell-phone object detection using pretrained Ultralytics YOLO (COCO class `cell phone`)
-- On-screen status, CSV event logging, screenshot capture
-- Optional serial alert messages for later ESP32 integration
+The original backend environment remains at the project root in `.venv`. The
+backend also supports its own optional `backend/.venv`.
 
-### Setup on Windows PowerShell
+## Run the backend
 
-Use a supported Python version for the installed MediaPipe release. If installation fails, use Python 3.11 in a fresh virtual environment.
+From the project root in PowerShell, start the real camera monitor and FastAPI
+server together:
 
 ```powershell
+.\.venv\Scripts\python.exe backend\src\main.py --camera 0
+```
+
+Or, from the `backend` folder:
+
+```powershell
+..\.venv\Scripts\python.exe src\main.py --camera 0
+```
+
+This serves the existing REST and WebSocket API on port `8000`. Check
+`http://127.0.0.1:8000/status`; confirmed drowsiness events remain in
+`backend/data/monitoring_history.sqlite3`.
+
+To create a new backend-local environment instead:
+
+```powershell
+Set-Location backend
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe src\main.py --camera 0
 ```
 
-### FastAPI dashboard backend
+The `backend/start_autonomous.bat` launcher starts the FastAPI server on port
+8000. `src/main.py` is the normal combined camera-monitor/backend entry point.
 
-Start the desktop monitor and its FastAPI backend together with:
+## Run the Flutter app
 
 ```powershell
-python src/main.py --camera 0
+Set-Location flutter_app
+flutter pub get
+flutter test
+flutter run
 ```
 
-This starts FastAPI on port `8000` automatically, assigns the camera to the
-desktop monitor, and sends real timestamped samples to the API. If an API is
-already running on port `8000`, the monitor asks it to release its camera
-before opening its own stream. The API remains available at `/status`,
-`/history`, and `/ws/events`; webcam frames are never sent to dashboard clients.
+On desktop, the Flutter app can find and start the sibling `backend/` folder.
+Android cannot launch Python on the computer, so start the backend on the
+computer first. The app retains automatic mDNS discovery and communicates with
+the backend on port `8000`.
 
-To run the backend's built-in camera pipeline without the separate desktop
-monitor, run `python api_server.py` instead. Do not start both camera pipelines
-independently; the internal handoff is performed automatically when launching
-`src/main.py`.
-
-The capture pipeline rejects webcams that open but only return blank/black
-frames, preserves the camera's native image aspect ratio for face analysis, and
-processes each captured frame only once. If the camera appears offline, check
-Windows camera privacy permissions, the physical privacy shutter, and the
-selected device/index. The terminal prints per-frame dimensions, face count,
-landmark availability, and measured left/right/average EAR. MediaPipe's
-FaceLandmarker Tasks result does not expose a face-confidence score, so it is
-reported as unavailable rather than estimated.
-
-Run the combined monitor and backend from the project directory:
+For Android wireless debugging, pair and connect the phone with the existing
+Android SDK's `adb`, then select it with Flutter:
 
 ```powershell
-python src/main.py --camera 0
+adb pair <phone-ip>:<pairing-port>
+adb connect <phone-ip>:<debugging-port>
+flutter devices
+flutter run -d <device-id>
 ```
 
-The desktop monitor sends a fresh sample every 0.5 seconds by default. Use
-`--no-backend-sync` to run it without publishing, or `--backend-url` to select
-another local ingestion URL.
-YOLO phone detections are included in those samples; the backend emits one
-WebSocket dashboard alert on each transition into a phone-detected episode.
+Keep the phone and backend computer on the same network for automatic backend
+discovery. `flutter_app/android/local.properties` retains this machine's
+existing Android SDK configuration.
 
-Confirmed eye-closure events (EAR below `0.18` continuously for more than
-2 seconds) are saved to `data/monitoring_history.sqlite3`. The `/history`
-response preserves its rolling graph samples in `data` and returns persistent
-event records in `events`. Drowsiness counts are read from the SQLite record
-count and remain stable across backend restarts.
+## Verification
 
-### Run
+Run the backend's focused tests from the project root:
+
 ```powershell
-python src/main.py --camera 0
-```
-Try another camera index if required:
-```powershell
-python src/main.py --camera 1
-```
-If the phone is exposed as a network stream, pass its stream URL:
-```powershell
-python src/main.py --camera "http://PHONE_STREAM_URL"
-```
-To run without the YOLO phone model:
-```powershell
-python src/main.py --camera 0 --no-phone
+Set-Location backend
+..\.venv\Scripts\python.exe -m unittest Function_Tests.test_detection_math Function_Tests.test_monitor_lock -v
 ```
 
-The first YOLO run may download `yolov8n.pt`, requiring internet access. Phone detection can be slow on a CPU and can miss phones; it detects a phone object, not whether the driver is using it.
+The backend preserves the existing `/status`, `/history`,
+`/emergency-contact`, `/internal/monitoring`, and `/ws/events` APIs.
+For detection setup, camera troubleshooting, limitations, and alert details,
+see [backend/README.md](backend/README.md).
 
-### Controls
-- `q`: quit
-- `s`: save screenshot to `logs/`
-
-### Optional ESP32 serial integration
-Once ESP32 firmware is ready and the correct port is known:
-```powershell
-python src/main.py --camera 0 --serial-port COM5
-```
-Replace `COM5` with the actual device port. The Python app sends newline-terminated messages like `ALERT,DROWSINESS|YAWNING`. Agree on and implement the same protocol in the ESP32 firmware before connecting a real buzzer or LED. Serial integration is optional and is not physically tested without the board.
-
-### Test the mathematical helpers
-```powershell
-python -m unittest discover -s tests -v
-```
-
-### Important limitations
-- EAR/MAR and head-pose thresholds need calibration for camera placement, face shape, lighting, and individual users.
-- Yawning uses a simple mouth-opening heuristic and may produce false positives.
-- Head direction is approximate and should be calibrated against neutral posture.
-- COCO phone detection detects a phone in the image; it does not confirm phone use by the driver.
-- No hardware is physically integrated or validated yet.
-- This prototype is not suitable for real driving or safety-critical use.
+This is a development prototype, not a certified safety device.

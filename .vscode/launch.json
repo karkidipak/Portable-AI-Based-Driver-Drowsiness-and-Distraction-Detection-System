@@ -1,0 +1,27 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Flutter Dashboard App",
+      "type": "dart",
+      "request": "launch",
+      "program": "${workspaceFolder}/flutter_app/lib/main.dart",
+      "cwd": "${workspaceFolder}/flutter_app"
+    },
+    {
+      "name": "Python FastAPI Backend",
+      "type": "python",
+      "request": "launch",
+      "program": "${workspaceFolder}/backend/src/main.py",
+      "cwd": "${workspaceFolder}/backend",
+      "args": ["--camera", "0"],
+      "console": "integratedTerminal"
+    }
+  ],
+  "compounds": [
+    {
+      "name": "Run Both (Backend + Flutter App)",
+      "configurations": ["Python FastAPI Backend", "Flutter Dashboard App"]
+    }
+  ]
+}

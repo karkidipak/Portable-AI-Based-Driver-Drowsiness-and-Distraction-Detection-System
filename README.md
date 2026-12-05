@@ -24,6 +24,52 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
+### FastAPI dashboard backend
+
+Start the desktop monitor and its FastAPI backend together with:
+
+```powershell
+python src/main.py --camera 0
+```
+
+This starts FastAPI on port `8000` automatically, assigns the camera to the
+desktop monitor, and sends real timestamped samples to the API. If an API is
+already running on port `8000`, the monitor asks it to release its camera
+before opening its own stream. The API remains available at `/status`,
+`/history`, and `/ws/events`; webcam frames are never sent to dashboard clients.
+
+To run the backend's built-in camera pipeline without the separate desktop
+monitor, run `python api_server.py` instead. Do not start both camera pipelines
+independently; the internal handoff is performed automatically when launching
+`src/main.py`.
+
+The capture pipeline rejects webcams that open but only return blank/black
+frames, preserves the camera's native image aspect ratio for face analysis, and
+processes each captured frame only once. If the camera appears offline, check
+Windows camera privacy permissions, the physical privacy shutter, and the
+selected device/index. The terminal prints per-frame dimensions, face count,
+landmark availability, and measured left/right/average EAR. MediaPipe's
+FaceLandmarker Tasks result does not expose a face-confidence score, so it is
+reported as unavailable rather than estimated.
+
+Run the combined monitor and backend from the project directory:
+
+```powershell
+python src/main.py --camera 0
+```
+
+The desktop monitor sends a fresh sample every 0.5 seconds by default. Use
+`--no-backend-sync` to run it without publishing, or `--backend-url` to select
+another local ingestion URL.
+YOLO phone detections are included in those samples; the backend emits one
+WebSocket dashboard alert on each transition into a phone-detected episode.
+
+Confirmed eye-closure events (EAR below `0.18` continuously for more than
+2 seconds) are saved to `data/monitoring_history.sqlite3`. The `/history`
+response preserves its rolling graph samples in `data` and returns persistent
+event records in `events`. Drowsiness counts are read from the SQLite record
+count and remain stable across backend restarts.
+
 ### Run
 ```powershell
 python src/main.py --camera 0

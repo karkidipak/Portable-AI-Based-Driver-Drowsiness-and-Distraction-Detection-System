@@ -51,24 +51,38 @@ class WebcamSource(CameraSource):
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.FRAME_HEIGHT)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-        # A device that opens but never produces a frame is useless to us.
+        last_frame = None
         for _ in range(config.WARMUP_READ_ATTEMPTS):
             ok, frame = cap.read()
             if ok and frame is not None and frame.size > 0:
+                last_frame = frame
+            if ok and frame is not None and frame.size > 0 and has_visual_signal(frame):
                 self._cap = cap
                 self.detail = "streaming"
                 return True
             time.sleep(0.08)
 
         cap.release()
-        self.detail = "opened but produced no frames"
+        if last_frame is not None:
+            mean, deviation = _frame_luminance_stats(last_frame)
+            self.detail = (
+                "camera returned black/near-black frames "
+                f"(gray mean={mean:.1f}, deviation={deviation:.1f})"
+            )
+        else:
+            self.detail = "camera opened but did not deliver frames"
+        print(
+            f"[WARN] {self.label} produced no usable frames: {self.detail}. "
+            "Check camera privacy permissions, shutter, and selected device.",
+            flush=True,
+        )
         return False
 
     def read(self):
         if self._cap is None:
             return False, None
         ok, frame = self._cap.read()
-        if not ok or frame is None or frame.size == 0:
+        if not ok or frame is None or frame.size == 0 or not has_visual_signal(frame):
             return False, None
         return True, frame
 
@@ -76,6 +90,18 @@ class WebcamSource(CameraSource):
         if self._cap is not None:
             self._cap.release()
             self._cap = None
+
+
+def has_visual_signal(frame):
+    """Reject black/noise-only frames while accepting dim but visible scenes."""
+    mean, deviation = _frame_luminance_stats(frame)
+    return mean >= 2.5 or deviation >= 4.0
+
+
+def _frame_luminance_stats(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    mean, deviation = cv2.meanStdDev(gray)
+    return float(mean[0, 0]), float(deviation[0, 0])
 
 
 class HttpMjpegSource(CameraSource):
@@ -104,7 +130,7 @@ class HttpMjpegSource(CameraSource):
         ok, _ = self.read()
         if not ok:
             self.release()
-            self.detail = "reached endpoint but no frame decoded"
+            self.detail = "endpoint returned no usable (non-black) frame"
             return False
 
         self.detail = "streaming"
@@ -118,7 +144,9 @@ class HttpMjpegSource(CameraSource):
         while time.perf_counter() < deadline:
             frame = self._pop_frame()
             if frame is not None:
-                return True, frame
+                if has_visual_signal(frame):
+                    return True, frame
+                continue
             try:
                 chunk = self._response.read(8192)
             except (OSError, ValueError):
@@ -210,12 +238,12 @@ def _candidate_sources():
             yield VideoFileSource(explicit["path"])
         return
 
-    for url in config.droidcam_candidates():
-        yield HttpMjpegSource(url)
-
     for index in config.WEBCAM_INDEXES:
         for backend_name in config.WEBCAM_BACKENDS:
             yield WebcamSource(index, backend_name)
+
+    for url in config.droidcam_candidates():
+        yield HttpMjpegSource(url)
 
     if config.SAMPLE_VIDEO_PATH.is_file():
         yield VideoFileSource(config.SAMPLE_VIDEO_PATH)

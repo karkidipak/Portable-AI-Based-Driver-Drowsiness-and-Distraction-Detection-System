@@ -7,6 +7,7 @@ Run from the project root with: python src/main.py
 """
 
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -38,8 +39,21 @@ def aspect_ratio(points):
     return (vertical1 + vertical2) / (2.0 * horizontal)
 
 
-from Function_Tests.driver_monitor import main
-
-
 if __name__ == "__main__":
-    main()
+    if "-h" in sys.argv or "--help" in sys.argv:
+        from Function_Tests.driver_monitor import main as run_monitor
+
+        run_monitor()
+    else:
+        os.environ["AUTONOMOUS_EXTERNAL_MONITOR"] = "1"
+        from server.auto_backend import start_backend
+        from server.monitor_lock import MonitorInstanceLock
+
+        with MonitorInstanceLock():
+            backend = start_backend()
+            try:
+                from Function_Tests.driver_monitor import main as run_monitor
+
+                run_monitor()
+            finally:
+                backend.stop()

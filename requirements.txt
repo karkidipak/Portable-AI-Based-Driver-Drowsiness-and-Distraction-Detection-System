@@ -7,3 +7,5 @@ pyserial
 fastapi
 uvicorn[standard]
 python-dotenv
+psutil
+zeroconf

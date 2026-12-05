@@ -14,6 +14,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FACE_MODEL_PATH = PROJECT_ROOT / "Function_Tests" / "face_landmarker.task"
 YOLO_MODEL_PATH = PROJECT_ROOT / "yolo11n.pt"
 SAMPLE_VIDEO_PATH = PROJECT_ROOT / "Function_Tests" / "test.mp4"
+HISTORY_DB_PATH = Path(
+    os.environ.get(
+        "AUTONOMOUS_HISTORY_DB",
+        PROJECT_ROOT / "data" / "monitoring_history.sqlite3",
+    )
+)
 
 FRAME_WIDTH = 960
 FRAME_HEIGHT = 540
@@ -54,7 +60,10 @@ DEFAULT_DROIDCAM_HOST = "192.168.137.252"
 
 # Local camera indexes are probed in this order when no explicit source is set.
 WEBCAM_INDEXES = (0, 1, 2)
-WEBCAM_BACKENDS = ("CAP_MSMF", "CAP_DSHOW", "CAP_ANY")
+WEBCAM_BACKENDS = ("CAP_DSHOW", "CAP_MSMF", "CAP_ANY")
+EXTERNAL_MONITOR_MODE = os.environ.get(
+    "AUTONOMOUS_EXTERNAL_MONITOR", ""
+).strip().lower() in {"1", "true", "yes", "on"}
 
 # How long a source may stay silent before it is considered dead and reopened.
 CAMERA_STALL_SECONDS = 3.0

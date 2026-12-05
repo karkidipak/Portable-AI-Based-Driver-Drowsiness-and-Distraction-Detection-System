@@ -1,8 +1,14 @@
 import os
+import sys
 import time
 import math
+import json
 import argparse
 import threading
+import uuid
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 import cv2
@@ -15,6 +21,11 @@ from ultralytics import YOLO
 # =========================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from server.camera import has_visual_signal
+
 FACE_MODEL_PATH = PROJECT_ROOT / "Function_Tests" / "face_landmarker.task"
 YOLO_MODEL_PATH = PROJECT_ROOT / "yolo11n.pt"
 #DEFAULT_CAMERA = "http://192.168.137.2:4747/video"
@@ -36,6 +47,29 @@ PHONE_CONFIDENCE = 0.35
 PHONE_CLASS_ID = 67
 PHONE_EVERY_N_FRAMES = 4
 
+
+def enhance_low_light(frame):
+    """Improve dim frames before face and phone detection."""
+    brightness = float(np.mean(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)))
+    if brightness >= 80.0:
+        return frame
+
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    lightness, a_channel, b_channel = cv2.split(lab)
+    clip_limit = 2.0 if brightness >= 45.0 else 3.0
+    clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(8, 8))
+    lightness = clahe.apply(lightness)
+    enhanced = cv2.cvtColor(
+        cv2.merge((lightness, a_channel, b_channel)),
+        cv2.COLOR_LAB2BGR,
+    )
+    gamma = 0.70 if brightness < 45.0 else 0.82
+    lookup = np.array(
+        [((index / 255.0) ** gamma) * 255.0 for index in range(256)],
+        dtype=np.uint8,
+    )
+    return cv2.LUT(enhanced, lookup)
+
 #CYAN = (0, 255, 220)
 # Change to a bright vibrant green
 GREEN = (70, 220, 100)
@@ -50,6 +84,60 @@ WINDOW_NAME = "AUTONOMOUS - Driver Monitoring"
 
 def log(message):
     print(message, flush=True)
+
+
+class BackendPublisher:
+    """Forward the newest real detector sample to the local FastAPI process."""
+
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+        self._condition = threading.Condition()
+        self._latest_sample = None
+        self._stopping = False
+        self._last_warning = 0.0
+        self._thread = threading.Thread(
+            target=self._run, name="backend-publisher", daemon=True
+        )
+
+    def start(self):
+        self._thread.start()
+
+    def publish(self, sample):
+        with self._condition:
+            self._latest_sample = sample
+            self._condition.notify()
+
+    def close(self):
+        with self._condition:
+            self._stopping = True
+            self._condition.notify()
+        self._thread.join(timeout=2.0)
+
+    def _run(self):
+        while True:
+            with self._condition:
+                while self._latest_sample is None and not self._stopping:
+                    self._condition.wait()
+                if self._latest_sample is None:
+                    return
+                sample = self._latest_sample
+                self._latest_sample = None
+
+            request = urllib.request.Request(
+                self.endpoint,
+                data=json.dumps(sample, allow_nan=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=1.0) as response:
+                    response.read()
+                self._last_warning = 0.0
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                now = time.monotonic()
+                if now - self._last_warning >= 5.0:
+                    log(f"[WARN] Backend telemetry sync failed: {exc}")
+                    self._last_warning = now
 
 
 def distance(a, b):
@@ -285,6 +373,16 @@ def parse_args():
         action="store_true",
         help="Disable YOLO phone detection"
     )
+    parser.add_argument(
+        "--backend-url",
+        default="http://127.0.0.1:8000/internal/monitoring",
+        help="Local FastAPI telemetry ingestion URL"
+    )
+    parser.add_argument(
+        "--no-backend-sync",
+        action="store_true",
+        help="Do not forward detection samples to the FastAPI backend"
+    )
     return parser.parse_args()
 
 
@@ -316,18 +414,21 @@ def open_camera(source):
                 else cv2.VideoCapture(camera_index, backend)
             )
             if camera.isOpened():
-                # isOpened() can be True even when no frame ever arrives, so prove it.
-                got_frame = False
+                # Verify both delivery and visible image content before accepting a source.
+                got_usable_frame = False
                 for _ in range(20):
                     ok, frame = camera.read()
-                    if ok and frame is not None:
-                        got_frame = True
+                    if ok and frame is not None and has_visual_signal(frame):
+                        got_usable_frame = True
                         break
                     time.sleep(0.1)
-                if got_frame:
-                    log(f"[INFO] Camera opened using {name} and delivers frames.")
+                if got_usable_frame:
+                    log(f"[INFO] Camera opened using {name} and delivers usable frames.")
                     return camera
-                log(f"[WARNING] {name} opened the camera but sent no frames. Trying next backend...")
+                log(
+                    f"[WARNING] {name} produced no usable image "
+                    "(black/near-black or no frames). Trying next backend..."
+                )
         except cv2.error as exc:
             log(f"[WARNING] Camera backend error: {exc}")
 
@@ -365,9 +466,9 @@ def main():
         ),
         running_mode=vision.RunningMode.VIDEO,
         num_faces=1,
-        min_face_detection_confidence=0.5,
-        min_face_presence_confidence=0.5,
-        min_tracking_confidence=0.5
+        min_face_detection_confidence=0.35,
+        min_face_presence_confidence=0.35,
+        min_tracking_confidence=0.35
     )
 
     face_model = vision.FaceLandmarker.create_from_options(
@@ -375,6 +476,7 @@ def main():
     )
 
     camera = None
+    backend_publisher = None
 
     try:
         phone_model = None
@@ -390,8 +492,14 @@ def main():
 
         if camera is None:
             raise RuntimeError(
-                "Cannot open the camera. Check that DroidCam is running."
+                "No camera produced a usable image. Check camera ownership, "
+                "privacy permissions, and the physical shutter."
             )
+
+        if not args.no_backend_sync:
+            backend_publisher = BackendPublisher(args.backend_url)
+            backend_publisher.start()
+            log(f"[INFO] Sending real detection samples to {args.backend_url}")
 
         log("[INFO] Camera ready.")
         log("[INFO] Face the camera for calibration.")
@@ -400,6 +508,8 @@ def main():
         program_start = time.perf_counter()
         last_timestamp = -1
         frame_count = 0
+        last_backend_sample = 0.0
+        last_backend_drowsiness_state = False
 
         calibration_start = None
         calibration_samples = []
@@ -408,11 +518,13 @@ def main():
         calibrated = False
 
         eyes_closed_start = None
+        eye_closure_episode_id = None
         mouth_open_start = None
         look_away_start = None
 
         phone_boxes = []
         phone_detected = False
+        consecutive_blank_frames = 0
 
         while True:
             try:
@@ -426,6 +538,16 @@ def main():
                 time.sleep(0.1)
                 continue
 
+            if not has_visual_signal(raw_frame):
+                eyes_closed_start = None
+                eye_closure_episode_id = None
+                consecutive_blank_frames += 1
+                if consecutive_blank_frames == 1 or consecutive_blank_frames % 120 == 0:
+                    log("[WARNING] Camera is returning black/near-black frames; check camera ownership, privacy shutter, and permissions.")
+                time.sleep(0.05)
+                continue
+            consecutive_blank_frames = 0
+
             frame_count += 1
 
             try:
@@ -437,6 +559,7 @@ def main():
                 break
 
             frame = cv2.flip(frame, 1)
+            frame = enhance_low_light(frame)
 
             height, width = frame.shape[:2]
             now = time.perf_counter()
@@ -464,9 +587,26 @@ def main():
             head_status = "NOT TRACKED"
             yaw = None
             pitch = None
+            left_eye = None
+            right_eye = None
+            eye_ratio = None
+            eye_landmarks_available = False
+            eye_closure_duration = 0.0
+            drowsiness_detected = False
+            distraction_detected = False
+            face_box = None
+            head_pose = None
 
             if found_face:
                 face = result.face_landmarks[0]
+                eye_indices = (
+                    33, 133, 160, 144, 158, 153,
+                    362, 263, 385, 380, 387, 373,
+                )
+                eye_landmarks_available = len(face) > max(eye_indices) and all(
+                    np.isfinite((face[index].x, face[index].y)).all()
+                    for index in eye_indices
+                )
 
                 points = [
                     (
@@ -475,6 +615,12 @@ def main():
                     )
                     for p in face
                 ]
+                face_box = (
+                    max(0, min(width - 1, min(point[0] for point in points))),
+                    max(0, min(height - 1, min(point[1] for point in points))),
+                    max(0, min(width - 1, max(point[0] for point in points))),
+                    max(0, min(height - 1, max(point[1] for point in points))),
+                )
 
                 draw_face_mesh(frame, points)
 
@@ -483,30 +629,38 @@ def main():
                     (18, height - 68), GREEN, 0.48
                 )
 
-                left_eye = opening_ratio(
-                    points, (33, 133),
-                    ((160, 144), (158, 153))
-                )
+                if eye_landmarks_available:
+                    left_eye = opening_ratio(
+                        points, (33, 133),
+                        ((160, 144), (158, 153))
+                    )
 
-                right_eye = opening_ratio(
-                    points, (362, 263),
-                    ((385, 380), (387, 373))
-                )
+                    right_eye = opening_ratio(
+                        points, (362, 263),
+                        ((385, 380), (387, 373))
+                    )
 
-                eye_ratio = (left_eye + right_eye) / 2.0
+                    eye_ratio = (left_eye + right_eye) / 2.0
 
-                if eye_ratio < EYE_THRESHOLD:
-                    if eyes_closed_start is None:
-                        eyes_closed_start = now
+                    if eye_ratio < EYE_THRESHOLD:
+                        if eyes_closed_start is None:
+                            eyes_closed_start = now
+                            eye_closure_episode_id = str(uuid.uuid4())
 
-                    closed_time = now - eyes_closed_start
-                    eye_status = f"CLOSED {closed_time:.1f}s"
+                        eye_closure_duration = now - eyes_closed_start
+                        eye_status = f"CLOSED {eye_closure_duration:.1f}s"
+                        drowsiness_detected = eye_closure_duration > EYE_CLOSED_SECONDS
 
-                    if closed_time >= EYE_CLOSED_SECONDS:
-                        alerts.append("POSSIBLE DROWSINESS")
+                        if drowsiness_detected:
+                            alerts.append("POSSIBLE DROWSINESS")
+                    else:
+                        eyes_closed_start = None
+                        eye_closure_episode_id = None
+                        eye_status = f"OPEN {eye_ratio:.2f}"
                 else:
                     eyes_closed_start = None
-                    eye_status = f"OPEN {eye_ratio:.2f}"
+                    eye_closure_episode_id = None
+                    eye_status = "NOT TRACKED"
 
                 mouth_ratio = opening_ratio(
                     points, (61, 291),
@@ -529,6 +683,8 @@ def main():
                 yaw, pitch = estimate_head_pose(
                     points, width, height
                 )
+                if yaw is not None and pitch is not None:
+                    head_pose = {"yaw": round(yaw, 2), "pitch": round(pitch, 2)}
 
                 if yaw is None:
                     head_status = "POSE UNAVAILABLE"
@@ -573,6 +729,7 @@ def main():
                             )
 
                             if away_time >= DISTRACTION_SECONDS:
+                                distraction_detected = True
                                 alerts.append("HEAD TURN DISTRACTION")
                         else:
                             look_away_start = None
@@ -587,6 +744,7 @@ def main():
                     (20, 220), GREEN, 0.7, 2
                 )
                 eyes_closed_start = None
+                eye_closure_episode_id = None
                 mouth_open_start = None
                 look_away_start = None
                 calibration_start = None
@@ -631,6 +789,10 @@ def main():
                 except Exception as exc:
                     log(f"[WARNING] Phone detector error: {exc}")
 
+            best_phone = max(phone_boxes, key=lambda item: item[4], default=None)
+            phone_confidence = best_phone[4] if best_phone else None
+            phone_box = best_phone[:4] if best_phone else None
+
             for x1, y1, x2, y2, confidence in phone_boxes:
                 cv2.rectangle(
                     frame, (x1, y1), (x2, y2), RED, 2
@@ -642,6 +804,42 @@ def main():
 
             if phone_detected:
                 alerts.append("PHONE DETECTED")
+
+            if backend_publisher is not None and (
+                now - last_backend_sample >= 0.5
+                or (drowsiness_detected and not last_backend_drowsiness_state)
+            ):
+                detection_status = (
+                    "drowsiness_and_distraction"
+                    if drowsiness_detected and distraction_detected
+                    else "drowsiness" if drowsiness_detected
+                    else "distraction" if distraction_detected
+                    else "face_missing" if not found_face
+                    else "eyes_unavailable" if not eye_landmarks_available
+                    else "monitoring"
+                )
+                ear = float(eye_ratio) if eye_ratio is not None else None
+                backend_publisher.publish({
+                    "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "face_detected": found_face,
+                    "face_box": face_box,
+                    "eye_landmarks_available": eye_landmarks_available,
+                    "left_ear": float(left_eye) if left_eye is not None else None,
+                    "right_ear": float(right_eye) if right_eye is not None else None,
+                    "eye_signal": ear,
+                    "ear": ear,
+                    "eye_closure_duration": eye_closure_duration,
+                    "eye_closure_episode_id": eye_closure_episode_id,
+                    "drowsiness_detected": drowsiness_detected,
+                    "distraction_detected": distraction_detected,
+                    "phone_detected": phone_detected,
+                    "phone_confidence": phone_confidence,
+                    "phone_box": phone_box,
+                    "head_pose": head_pose,
+                    "detection_status": detection_status,
+                })
+                last_backend_sample = now
+            last_backend_drowsiness_state = drowsiness_detected
 
             statuses = [
                 (
@@ -691,6 +889,9 @@ def main():
                 )
 
     finally:
+        if backend_publisher is not None:
+            backend_publisher.close()
+
         if camera is not None:
             camera.release()
 

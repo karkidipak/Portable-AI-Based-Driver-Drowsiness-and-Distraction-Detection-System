@@ -46,9 +46,15 @@ def opening_ratio(points, corners, lid_pairs):
 
 
 def eye_ratio(points):
+    left, right = eye_ratios(points)
+    return (left + right) / 2.0
+
+
+def eye_ratios(points):
+    """Return left and right eye aspect ratios separately."""
     left = opening_ratio(points, LEFT_EYE_CORNERS, LEFT_EYE_LIDS)
     right = opening_ratio(points, RIGHT_EYE_CORNERS, RIGHT_EYE_LIDS)
-    return (left + right) / 2.0
+    return left, right
 
 
 def mouth_ratio(points):

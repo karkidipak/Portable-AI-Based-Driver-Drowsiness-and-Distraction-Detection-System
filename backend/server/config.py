@@ -139,3 +139,16 @@ def droidcam_candidates():
 
 MAX_FRAME_AGE_SECONDS = _env_float("AUTONOMOUS_MAX_FRAME_AGE", 5.0)
 HEALTH_POLL_HINT_SECONDS = 2.0
+
+# Optional Raspberry Pi hardware outputs.
+# Enable with AUTONOMOUS_BUZZER_ENABLED=1 in the Pi environment.
+BUZZER_PINS = (
+    _env_int("AUTONOMOUS_BUZZER_1_PIN", 26),
+    _env_int("AUTONOMOUS_BUZZER_2_PIN", 16),
+    _env_int("AUTONOMOUS_BUZZER_3_PIN", 23),
+)
+RGB_LED_PINS = (
+    _env_int("AUTONOMOUS_LED_RED_PIN", 17),
+    _env_int("AUTONOMOUS_LED_GREEN_PIN", 27),
+    _env_int("AUTONOMOUS_LED_BLUE_PIN", 22),
+)

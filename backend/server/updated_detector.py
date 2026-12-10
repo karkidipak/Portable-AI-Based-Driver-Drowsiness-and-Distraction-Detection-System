@@ -95,14 +95,21 @@ class DriverDetector:
         return True
 
     def _load_phone_model(self):
-        if not config.YOLO_MODEL_PATH.is_file():
-            return
-        try:
-            from ultralytics import YOLO
+        """Load the lightweight ONNX phone detector using OpenCV DNN."""
+        model_path = config.PHONE_ONNX_MODEL_PATH
 
-            self._phone_model = YOLO(str(config.YOLO_MODEL_PATH))
-        except Exception:
+        if not model_path.is_file():
+            print("[WARN] ONNX phone model missing:", model_path, flush=True)
+            return
+
+        try:
+            self._phone_model = cv2.dnn.readNetFromONNX(str(model_path))
+            self._phone_model.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            self._phone_model.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+            print("[INFO] ONNX phone detector loaded successfully.", flush=True)
+        except Exception as exc:
             self._phone_model = None
+            print("[ERROR] Could not load ONNX phone model:", repr(exc), flush=True)
 
     def close(self):
         if self._face_model is not None:
@@ -423,11 +430,13 @@ class DriverDetector:
 
     # -- phone detection ------------------------------------------------
     def _detect_phone(self, frame, result):
+        """Run YOLO ONNX inference and detect COCO class 67: cell phone."""
         if self._phone_model is None:
             self._phone_detected = False
             self._phone_confidence = None
             self._phone_box = None
             return
+
         if self._frame_count % config.PHONE_EVERY_N_FRAMES != 0:
             result.phone_detected = self._phone_detected
             result.phone_confidence = self._phone_confidence
@@ -435,33 +444,80 @@ class DriverDetector:
             return
 
         try:
-            predictions = self._phone_model.predict(
-                frame, verbose=False, conf=config.PHONE_CONFIDENCE, imgsz=640
+            original_h, original_w = frame.shape[:2]
+            input_w, input_h = 640, 480
+
+            # Preserve aspect ratio and pad to the model input dimensions.
+            scale = min(input_w / original_w, input_h / original_h)
+            resized_w = int(round(original_w * scale))
+            resized_h = int(round(original_h * scale))
+
+            resized = cv2.resize(frame, (resized_w, resized_h))
+            canvas = np.full((input_h, input_w, 3), 114, dtype=np.uint8)
+
+            pad_x = (input_w - resized_w) // 2
+            pad_y = (input_h - resized_h) // 2
+            canvas[pad_y:pad_y + resized_h, pad_x:pad_x + resized_w] = resized
+
+            blob = cv2.dnn.blobFromImage(
+                canvas, 1.0 / 255.0, (input_w, input_h),
+                swapRB=True, crop=False
             )
+
+            self._phone_model.setInput(blob)
+            output = self._phone_model.forward()
+
+            predictions = np.asarray(output).squeeze()
+
+            if predictions.ndim != 2:
+                raise ValueError("Unexpected ONNX output shape: " + str(predictions.shape))
+
+            # YOLO11 output: 4 box values + 80 COCO class scores.
+            if predictions.shape[0] == 84:
+                predictions = predictions.T
+            elif predictions.shape[1] != 84:
+                raise ValueError("Expected 84 output values, got " + str(predictions.shape))
+
+            class_scores = predictions[:, 4:]
+            class_ids = np.argmax(class_scores, axis=1)
+            confidences = class_scores[np.arange(len(class_scores)), class_ids]
+
+            phone_indices = np.where(
+                (class_ids == config.PHONE_CLASS_ID) &
+                (confidences >= config.PHONE_CONFIDENCE)
+            )[0]
+
+            detection = None
+
+            if len(phone_indices):
+                best = phone_indices[np.argmax(confidences[phone_indices])]
+                cx, cy, bw, bh = predictions[best, :4]
+                confidence = float(confidences[best])
+
+                x1 = int((cx - bw / 2 - pad_x) / scale)
+                y1 = int((cy - bh / 2 - pad_y) / scale)
+                x2 = int((cx + bw / 2 - pad_x) / scale)
+                y2 = int((cy + bh / 2 - pad_y) / scale)
+
+                x1 = max(0, min(original_w - 1, x1))
+                y1 = max(0, min(original_h - 1, y1))
+                x2 = max(0, min(original_w - 1, x2))
+                y2 = max(0, min(original_h - 1, y2))
+
+                if x2 > x1 and y2 > y1:
+                    detection = (confidence, (x1, y1, x2, y2))
+
         except Exception as exc:
-            print("[WARN] Phone detector error: " + repr(exc), flush=True)
+            print("[WARN] ONNX phone detector error:", repr(exc), flush=True)
             result.phone_detected = self._phone_detected
             result.phone_confidence = self._phone_confidence
             result.phone_box = self._phone_box
             return
 
-        detection = None
-        if predictions and predictions[0].boxes is not None:
-            for box in predictions[0].boxes:
-                if int(box.cls[0].item()) != config.PHONE_CLASS_ID:
-                    continue
-                confidence = float(box.conf[0].item())
-                if confidence < config.PHONE_CONFIDENCE:
-                    continue
-                detection = (
-                    confidence,
-                    tuple(int(v) for v in box.xyxy[0].tolist()),
-                )
-                break
-
         self._phone_detected = detection is not None
         self._phone_confidence = detection[0] if detection else None
         self._phone_box = detection[1] if detection else None
+
         result.phone_detected = self._phone_detected
         result.phone_confidence = self._phone_confidence
         result.phone_box = self._phone_box

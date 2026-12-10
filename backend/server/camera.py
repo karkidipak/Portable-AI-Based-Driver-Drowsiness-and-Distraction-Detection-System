@@ -32,12 +32,62 @@ class CameraSource:
     def release(self):
         raise NotImplementedError
 
+class Picamera2Source(CameraSource):
+    def __init__(self):
+        self.label = "Raspberry Pi Camera"
+        self._camera = None
 
+    def open(self):
+        try:
+            from picamera2 import Picamera2
+
+            camera = Picamera2()
+            camera.configure(
+                camera.create_video_configuration(
+                    main={"size": (640, 480), "format": "BGR888"}
+                )
+            )
+            camera.start()
+            time.sleep(2)
+
+            frame = camera.capture_array()
+            if frame is None or frame.size == 0 or not has_visual_signal(frame):
+                camera.stop()
+                self.detail = "No usable camera image"
+                return False
+
+            self._camera = camera
+            self.detail = "streaming"
+            print("[INFO] Raspberry Pi Camera connected", flush=True)
+            return True
+
+        except Exception as exc:
+            self.detail = str(exc)
+            print(f"[WARN] Pi camera failed: {exc}", flush=True)
+            return False
+
+    def read(self):
+        if self._camera is None:
+            return False, None
+        try:
+            frame = self._camera.capture_array()
+            if frame is None or frame.size == 0:
+                return False, None
+            return True, frame
+        except Exception:
+            return False, None
+
+    def release(self):
+        if self._camera is not None:
+            self._camera.stop()
+            self._camera = None
 class WebcamSource(CameraSource):
+
     def __init__(self, index, backend_name):
         self.index = index
         self.backend_name = backend_name
         self.label = f"webcam {index} ({backend_name})"
+
         self._cap = None
 
     def open(self):
@@ -237,7 +287,7 @@ def _candidate_sources():
         elif kind == "file":
             yield VideoFileSource(explicit["path"])
         return
-
+    yield Picamera2Source()
     for index in config.WEBCAM_INDEXES:
         for backend_name in config.WEBCAM_BACKENDS:
             yield WebcamSource(index, backend_name)

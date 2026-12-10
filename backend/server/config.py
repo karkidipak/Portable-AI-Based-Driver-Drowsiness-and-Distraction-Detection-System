@@ -13,6 +13,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 FACE_MODEL_PATH = PROJECT_ROOT / "Function_Tests" / "face_landmarker.task"
 YOLO_MODEL_PATH = PROJECT_ROOT / "yolo11n.pt"
+PHONE_ONNX_MODEL_PATH = PROJECT_ROOT / "models" / "yolo11n.onnx"
 SAMPLE_VIDEO_PATH = PROJECT_ROOT / "Function_Tests" / "test.mp4"
 HISTORY_DB_PATH = Path(
     os.environ.get(

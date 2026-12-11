@@ -22,6 +22,7 @@ class DetectionResult:
     faces_detected: int = 0
     face_box: tuple = None
     face_confidence: float = None
+    landmarks: list = None
     left_ear: float = None
     right_ear: float = None
     ear: float = None
@@ -33,6 +34,7 @@ class DetectionResult:
     head_pose: dict = None
     eye_status: str = "NOT TRACKED"
     mouth_status: str = "NOT TRACKED"
+    mouth_open_duration: float = 0.0
     head_status: str = "NOT TRACKED"
     phone_detected: bool = False
     phone_confidence: float = None
@@ -171,6 +173,7 @@ class DriverDetector:
 
         observation = self._face_model.detect(frame, timestamp_ms)
         points = observation.points
+        result.landmarks = points if points else None
         result.found_face = observation.face_box is not None
         result.faces_detected = int(result.found_face)
         result.face_box = observation.face_box
@@ -213,7 +216,7 @@ class DriverDetector:
         # the WebSocket broadcaster.
         now = time.perf_counter()
         if (
-            now - self._last_eye_signal_emit >= 0.5
+            now - self._last_eye_signal_emit >= 0.2
             or (
                 result.drowsiness_detected
                 and not self._last_drowsy_monitoring_state
@@ -325,31 +328,31 @@ class DriverDetector:
         closed_for = now - self._eyes_closed_since
         result.eye_closure_duration = closed_for
         result.eye_closure_episode_id = self._eye_closure_episode_id
-        result.drowsiness_detected = closed_for > config.EYE_CLOSED_SECONDS
+        result.drowsiness_detected = closed_for >= config.EYE_CLOSED_SECONDS
         result.eye_status = f"CLOSED {closed_for:.1f}s"
 
-        if closed_for > config.EYE_CLOSED_SECONDS:
+        if closed_for >= config.EYE_CLOSED_SECONDS:
             result.alerts.append("POSSIBLE DROWSINESS")
 
     def _analyse_mouth(self, points, now, result):
         ratio = geometry.mouth_ratio(points, self._landmark_topology)
         if ratio <= config.MOUTH_THRESHOLD:
             self._mouth_open_since = None
+            result.mouth_open_duration = 0.0
             result.mouth_status = f"NORMAL {ratio:.2f}"
             return
 
         if self._mouth_open_since is None:
             self._mouth_open_since = now
         open_for = now - self._mouth_open_since
+        result.mouth_open_duration = open_for
         result.mouth_status = f"OPEN {open_for:.1f}s"
 
         if open_for < config.YAWN_SECONDS:
             return
 
         result.alerts.append("POSSIBLE YAWN")
-        if open_for >= config.DROWSY_EVENT_DURATION and self._cooldown_passed(
-            self._last_yawn_emit, now
-        ):
+        if self._cooldown_passed(self._last_yawn_emit, now):
             self._last_yawn_emit = now
             result.events.append(
                 {
@@ -370,19 +373,10 @@ class DriverDetector:
             return
         result.head_pose = {"yaw": round(yaw, 2), "pitch": round(pitch, 2)}
 
-        if self._calibration_start is None:
-            self._calibration_start = now
-
+        # No startup learning delay: use the first valid head pose as neutral.
         if not self._calibrated:
-            if now - self._calibration_start < 2.0:
-                self._calibration_samples.append((yaw, pitch))
-                result.head_status = "CALIBRATING"
-                return
-            if not self._calibration_samples:
-                result.head_status = "CALIBRATING"
-                return
-            self._neutral_yaw = float(np.mean([s[0] for s in self._calibration_samples]))
-            self._neutral_pitch = float(np.mean([s[1] for s in self._calibration_samples]))
+            self._neutral_yaw = float(yaw)
+            self._neutral_pitch = float(pitch)
             self._calibrated = True
 
         delta_yaw = yaw - self._neutral_yaw

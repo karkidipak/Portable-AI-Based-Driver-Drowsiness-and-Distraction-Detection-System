@@ -155,7 +155,7 @@ def broadcast(event, source="internal"):
                 and payload.get("face_detected")
                 and payload.get("eye_landmarks_available")
                 and valid_ear
-                and closure_duration > config.EYE_CLOSED_SECONDS
+                and closure_duration >= config.EYE_CLOSED_SECONDS
             )
             distraction_detected = bool(payload.get("distraction_detected"))
             phone_detected = bool(payload.get("phone_detected"))
@@ -241,8 +241,12 @@ def broadcast(event, source="internal"):
                 "timestamp": payload["timestamp"],
                 "detection_status": payload.get("detection_status", "monitoring"),
             }
+            yawn_detected = bool(
+                payload.get("mouth_status", "").startswith("OPEN")
+                and float(payload.get("mouth_open_duration") or 0.0) >= config.YAWN_SECONDS
+            )
             hardware.update_alert(
-                drowsiness=drowsiness_detected,
+                drowsiness=drowsiness_detected or yawn_detected,
                 distraction=distraction_detected,
                 phone=phone_detected,
             )

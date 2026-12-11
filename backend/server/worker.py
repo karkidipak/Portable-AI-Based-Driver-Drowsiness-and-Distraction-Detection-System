@@ -1,7 +1,8 @@
 """Private camera capture and AI analysis; frames are never streamed."""
+from server import hardware
 import threading, time
 from datetime import datetime, timezone
-from . import camera, config, events
+from . import camera, config, events, overlay
 from .updated_detector import DriverDetector
 _state_lock=threading.Lock()
 _state={"camera_online":False,"source":"not connected","detail":"Waiting for capture thread.","fps":0.0}
@@ -45,10 +46,13 @@ class CaptureWorker(threading.Thread):
             _set_state(camera_online=False,detail="Camera stopped sending frames. Reconnecting..."); self._stop_event.wait(config.RECONNECT_DELAY_SECONDS)
 class AnalysisWorker(threading.Thread):
     def __init__(self,capture,on_event=None,enable_phone=True):
-        super().__init__(daemon=True,name="analysis"); self._capture=capture; self._stop_event=threading.Event(); self._on_event=on_event; self._enable_phone=enable_phone; self._detector=None; self._ready=threading.Event(); self._fps=0.0
+        super().__init__(daemon=True,name="analysis"); self._capture=capture; self._stop_event=threading.Event(); self._on_event=on_event; self._enable_phone=enable_phone; self._detector=None; self._ready=threading.Event(); self._fps=0.0; self._preview_lock=threading.Lock(); self._annotated_frame=None
     @property
     def ready(self): return self._ready.is_set()
     def stop(self): self._stop_event.set()
+    def latest_annotated(self):
+        with self._preview_lock:
+            return None if self._annotated_frame is None else self._annotated_frame.copy()
     def _emit_status(self, detection_status, camera_active):
         if self._on_event is None:
             return
@@ -109,7 +113,23 @@ class AnalysisWorker(threading.Thread):
                 now=time.perf_counter(); delta=now-previous; previous=now
                 if delta>0:
                     instant=1/delta; self._fps=instant if not self._fps else self._fps*.85+instant*.15; _set_state(fps=round(self._fps,1))
+                # Update physical warnings from the live AI result.
+                yawn_detected = (
+                    result.mouth_open_duration >= config.YAWN_SECONDS
+                )
+                hardware.update_alert(
+                    drowsiness=result.drowsiness_detected or yawn_detected,
+                    distraction=result.distraction_detected,
+                    phone=result.phone_detected,
+                )
+
                 if self._on_event:
                     for event in result.events: self._on_event(event)
+
+                # Draw on a separate frame; never modify the capture buffer.
+                preview = overlay.draw_ai_preview(frame.copy(), result, self._fps)
+                with self._preview_lock:
+                    self._annotated_frame = preview
+
                 time.sleep(.005)
         finally: self._detector.close()

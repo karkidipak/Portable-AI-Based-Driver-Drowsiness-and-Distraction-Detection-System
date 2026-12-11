@@ -1,4 +1,4 @@
-"""AUTONOMOUS driver safety API. Camera frames are processed locally, never streamed."""
+"""AUTONOMOUS driver safety API. Camera frames are processed locally and optionally previewed over the local network."""
 import asyncio
 import ipaddress
 import math
@@ -8,6 +8,10 @@ from typing import Optional
 from dotenv import load_dotenv
 load_dotenv()  # Read private Twilio credentials from the project .env file.
 from fastapi import FastAPI,WebSocket,WebSocketDisconnect,HTTPException,Query,Request
+from fastapi.responses import StreamingResponse
+import cv2
+import time
+
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel,Field
 from server import events,notifications,discovery,config
@@ -135,11 +139,62 @@ def status_payload():
         'timestamp':monitoring['timestamp'] or datetime.now(timezone.utc).isoformat()
     }
 @app.get('/')
-def home(): return {'status':'connected','device':'AUTONOMOUS','message':'AI monitoring active. Camera frames are processed locally and never streamed.','endpoints':['/health','/status','/history','/emergency-contact','/ws/events']}
+def home(): return {'status':'connected','device':'AUTONOMOUS','message':'AI monitoring active. Local camera preview available at /video.','endpoints':['/health','/status','/history','/emergency-contact','/ws/events']}
 @app.get('/health')
 def health(): return status_payload()
 @app.get('/status')
 def status(): return status_payload()
+
+def _mjpeg_frame_generator():
+    """Stream the existing AI camera frames as MJPEG."""
+    while True:
+        frame = analysis_worker.latest_annotated()
+        if frame is None:
+            frame = capture_worker.latest()
+
+        if frame is None:
+            time.sleep(0.1)
+            continue
+
+        ok, encoded = cv2.imencode(
+            ".jpg", frame,
+            [int(cv2.IMWRITE_JPEG_QUALITY), 75]
+        )
+
+        if ok:
+            yield (
+                b"--frame\\r\\n"
+                b"Content-Type: image/jpeg\\r\\n\\r\\n"
+                + encoded.tobytes()
+                + b"\\r\\n"
+            )
+
+        time.sleep(0.1)
+
+
+@app.get('/video')
+def video():
+    if config.EXTERNAL_MONITOR_MODE:
+        raise HTTPException(
+            status_code=503,
+            detail="Camera is managed by the external monitor."
+        )
+
+    if capture_worker.latest() is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Camera is not ready. Try again shortly."
+        )
+
+    return StreamingResponse(
+        _mjpeg_frame_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no"
+        }
+    )
+
 @app.get('/history')
 def history(limit:int=Query(default=120,ge=1,le=3600)):
     data=events.get_history(limit)

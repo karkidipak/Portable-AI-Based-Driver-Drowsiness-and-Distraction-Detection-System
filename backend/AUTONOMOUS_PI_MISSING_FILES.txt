@@ -1,0 +1,772 @@
+
+==================== server/camera.py ====================
+"""Camera sources for the AUTONOMOUS server.
+
+A source is anything that can hand back frames: a local webcam, the DroidCam
+phone camera exposed over HTTP, or a video file used for demos and tests.
+
+The important behaviour here is honesty about failure. A device can open and
+still never deliver a frame (that is what a disconnected DroidCam virtual camera
+does), so every source is validated by actually reading a frame before it is
+accepted.
+"""
+
+import time
+import urllib.error
+import urllib.request
+
+import cv2
+import numpy as np
+
+from . import config
+
+
+class CameraSource:
+    """Base interface for anything that produces BGR frames."""
+
+    label = "camera"
+    detail = ""
+
+    def read(self):
+        """Return (ok, frame). Must never raise for recoverable conditions."""
+        raise NotImplementedError
+
+    def release(self):
+        raise NotImplementedError
+
+class Picamera2Source(CameraSource):
+    def __init__(self):
+        self.label = "Raspberry Pi Camera"
+        self._camera = None
+
+    def open(self):
+        try:
+            from picamera2 import Picamera2
+
+            camera = Picamera2()
+            camera.configure(
+                camera.create_video_configuration(
+                    main={"size": (640, 480), "format": "BGR888"}
+                )
+            )
+            camera.start()
+            time.sleep(2)
+
+            frame = camera.capture_array()
+            if frame is None or frame.size == 0 or not has_visual_signal(frame):
+                camera.stop()
+                self.detail = "No usable camera image"
+                return False
+
+            self._camera = camera
+            self.detail = "streaming"
+            print("[INFO] Raspberry Pi Camera connected", flush=True)
+            return True
+
+        except Exception as exc:
+            self.detail = str(exc)
+            print(f"[WARN] Pi camera failed: {exc}", flush=True)
+            return False
+
+    def read(self):
+        if self._camera is None:
+            return False, None
+        try:
+            frame = self._camera.capture_array()
+            if frame is None or frame.size == 0:
+                return False, None
+            return True, frame
+        except Exception:
+            return False, None
+
+    def release(self):
+        if self._camera is not None:
+            self._camera.stop()
+            self._camera = None
+class WebcamSource(CameraSource):
+
+    def __init__(self, index, backend_name):
+        self.index = index
+        self.backend_name = backend_name
+        self.label = f"webcam {index} ({backend_name})"
+
+        self._cap = None
+
+    def open(self):
+        backend = getattr(cv2, self.backend_name, cv2.CAP_ANY)
+        cap = cv2.VideoCapture(self.index, backend)
+        if not cap.isOpened():
+            cap.release()
+            return False
+
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.FRAME_WIDTH)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.FRAME_HEIGHT)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        last_frame = None
+        for _ in range(config.WARMUP_READ_ATTEMPTS):
+            ok, frame = cap.read()
+            if ok and frame is not None and frame.size > 0:
+                last_frame = frame
+            if ok and frame is not None and frame.size > 0 and has_visual_signal(frame):
+                self._cap = cap
+                self.detail = "streaming"
+                return True
+            time.sleep(0.08)
+
+        cap.release()
+        if last_frame is not None:
+            mean, deviation = _frame_luminance_stats(last_frame)
+            self.detail = (
+                "camera returned black/near-black frames "
+                f"(gray mean={mean:.1f}, deviation={deviation:.1f})"
+            )
+        else:
+            self.detail = "camera opened but did not deliver frames"
+        print(
+            f"[WARN] {self.label} produced no usable frames: {self.detail}. "
+            "Check camera privacy permissions, shutter, and selected device.",
+            flush=True,
+        )
+        return False
+
+    def read(self):
+        if self._cap is None:
+            return False, None
+        ok, frame = self._cap.read()
+        if not ok or frame is None or frame.size == 0 or not has_visual_signal(frame):
+            return False, None
+        return True, frame
+
+    def release(self):
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
+
+
+def has_visual_signal(frame):
+    """Reject black/noise-only frames while accepting dim but visible scenes."""
+    mean, deviation = _frame_luminance_stats(frame)
+    return mean >= 2.5 or deviation >= 4.0
+
+
+def _frame_luminance_stats(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    mean, deviation = cv2.meanStdDev(gray)
+    return float(mean[0, 0]), float(deviation[0, 0])
+
+
+class HttpMjpegSource(CameraSource):
+    """Reads a multipart MJPEG stream such as DroidCam's /video endpoint."""
+
+    def __init__(self, url, timeout=6.0):
+        self.url = url
+        self.timeout = timeout
+        self.label = url
+        self._response = None
+        self._buffer = bytearray()
+
+    def open(self):
+        try:
+            request = urllib.request.Request(
+                self.url,
+                headers={"User-Agent": "AUTONOMOUS-monitor/1.0"},
+            )
+            response = urllib.request.urlopen(request, timeout=self.timeout)
+        except (urllib.error.URLError, OSError, ValueError):
+            self.detail = "endpoint unreachable"
+            return False
+
+        self._response = response
+        self._buffer = bytearray()
+        ok, _ = self.read()
+        if not ok:
+            self.release()
+            self.detail = "endpoint returned no usable (non-black) frame"
+            return False
+
+        self.detail = "streaming"
+        return True
+
+    def read(self):
+        if self._response is None:
+            return False, None
+
+        deadline = time.perf_counter() + self.timeout
+        while time.perf_counter() < deadline:
+            frame = self._pop_frame()
+            if frame is not None:
+                if has_visual_signal(frame):
+                    return True, frame
+                continue
+            try:
+                chunk = self._response.read(8192)
+            except (OSError, ValueError):
+                return False, None
+            if not chunk:
+                return False, None
+            self._buffer.extend(chunk)
+
+        return False, None
+
+    def _pop_frame(self):
+        start = self._buffer.find(b"\xff\xd8")
+        if start == -1:
+            if len(self._buffer) > 4:
+                del self._buffer[:-4]
+            return None
+
+        end = self._buffer.find(b"\xff\xd9", start + 2)
+        if end == -1:
+            if start > 0:
+                del self._buffer[:start]
+            return None
+
+        jpeg = bytes(self._buffer[start:end + 2])
+        del self._buffer[:end + 2]
+        frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if frame is None or frame.size == 0:
+            return None
+        return frame
+
+    def release(self):
+        if self._response is not None:
+            try:
+                self._response.close()
+            except Exception:
+                pass
+            self._response = None
+        self._buffer = bytearray()
+
+
+class VideoFileSource(CameraSource):
+    """Loops a video file so the dashboard can be demonstrated without hardware."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.label = f"file {path}"
+        self._cap = None
+
+    def open(self):
+        cap = cv2.VideoCapture(self.path)
+        if not cap.isOpened():
+            cap.release()
+            self.detail = "video file could not be opened"
+            return False
+        self._cap = cap
+        self.detail = "looping file"
+        return True
+
+    def read(self):
+        if self._cap is None:
+            return False, None
+        ok, frame = self._cap.read()
+        if not ok or frame is None or frame.size == 0:
+            # Loop back to the first frame instead of going dark.
+            self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ok, frame = self._cap.read()
+            if not ok or frame is None or frame.size == 0:
+                return False, None
+        return True, frame
+
+    def release(self):
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
+
+
+def _candidate_sources():
+    """Build the ordered list of sources to try, best first."""
+    explicit = config.explicit_camera_source()
+    if explicit is not None:
+        kind = explicit.get("kind")
+        if kind == "webcam":
+            index = explicit["index"]
+            for backend_name in config.WEBCAM_BACKENDS:
+                yield WebcamSource(index, backend_name)
+        elif kind == "http":
+            yield HttpMjpegSource(explicit["url"])
+        elif kind == "file":
+            yield VideoFileSource(explicit["path"])
+        return
+    yield Picamera2Source()
+    for index in config.WEBCAM_INDEXES:
+        for backend_name in config.WEBCAM_BACKENDS:
+            yield WebcamSource(index, backend_name)
+
+    for url in config.droidcam_candidates():
+        yield HttpMjpegSource(url)
+
+    if config.SAMPLE_VIDEO_PATH.is_file():
+        yield VideoFileSource(config.SAMPLE_VIDEO_PATH)
+
+
+def open_first_available(on_attempt=None):
+    """Return the first source that truly delivers a frame, or None."""
+    for source in _candidate_sources():
+        if on_attempt is not None:
+            on_attempt(source.label)
+        if source.open():
+            return source
+        source.release()
+    return None
+
+
+
+==================== server/discovery.py ====================
+"""mDNS discovery for the local FastAPI backend."""
+
+import ipaddress
+import socket
+import threading
+
+import psutil
+from zeroconf import IPVersion, ServiceInfo, Zeroconf
+
+
+SERVICE_TYPE = "_drowsiness._tcp.local."
+SERVICE_NAME = "Driver Monitor._drowsiness._tcp.local."
+SERVICE_PORT = 8000
+_WIFI_NAME_MARKERS = ("wi-fi", "wifi", "wireless", "wlan", "802.11", "wlp")
+
+_lock = threading.Lock()
+_zeroconf = None
+_service_info = None
+
+
+def _is_usable_ipv4(address):
+    try:
+        parsed = ipaddress.IPv4Address(address)
+    except ipaddress.AddressValueError:
+        return False
+    return not (
+        parsed.is_loopback
+        or parsed.is_link_local
+        or parsed.is_unspecified
+        or parsed.is_multicast
+    )
+
+
+def _default_route_ipv4():
+    """Ask the OS which local IPv4 it would use for an outbound connection."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("8.8.8.8", 80))
+            address = probe.getsockname()[0]
+            return address if _is_usable_ipv4(address) else None
+    except OSError:
+        return None
+
+
+def get_active_ipv4():
+    """Select an active Wi-Fi adapter address, preferring the default route."""
+    route_address = _default_route_ipv4()
+    candidates = []
+
+    for interface, addresses in psutil.net_if_addrs().items():
+        if not any(marker in interface.lower() for marker in _WIFI_NAME_MARKERS):
+            continue
+        stats = psutil.net_if_stats().get(interface)
+        if stats is None or not stats.isup:
+            continue
+        for address in addresses:
+            if address.family == socket.AF_INET and _is_usable_ipv4(address.address):
+                candidates.append(address.address)
+
+    if route_address in candidates:
+        return route_address
+    return sorted(candidates)[0] if candidates else None
+
+
+def register():
+    """Register or refresh the mDNS service and return (ip, port, success)."""
+    global _zeroconf, _service_info
+
+    address = get_active_ipv4()
+    with _lock:
+        if _zeroconf is not None and _service_info is not None:
+            registered_address = socket.inet_ntoa(_service_info.addresses[0])
+            if registered_address == address:
+                return address, SERVICE_PORT, True
+            _close_service(_zeroconf, _service_info)
+            _zeroconf = None
+            _service_info = None
+
+        if address is None:
+            print("[WARN] mDNS could not find an active Wi-Fi IPv4 address.", flush=True)
+            return None, SERVICE_PORT, False
+
+        try:
+            zeroconf = Zeroconf(ip_version=IPVersion.V4Only)
+            service_info = ServiceInfo(
+                type_=SERVICE_TYPE,
+                name=SERVICE_NAME,
+                addresses=[socket.inet_aton(address)],
+                port=SERVICE_PORT,
+                properties={"api": "/status"},
+            )
+            zeroconf.register_service(service_info)
+        except Exception as exc:
+            if "zeroconf" in locals():
+                try:
+                    zeroconf.close()
+                except Exception as close_exc:
+                    print(f"[WARN] mDNS cleanup failed: {close_exc}", flush=True)
+            print(f"[WARN] mDNS registration failed: {exc}", flush=True)
+            return address, SERVICE_PORT, False
+
+        _zeroconf = zeroconf
+        _service_info = service_info
+
+    print(
+        f"[INFO] Selected Wi-Fi IPv4: {address}",
+        flush=True,
+    )
+    print(
+        f"[INFO] mDNS service registered: {_service_info.name} "
+        f"at {address}:{SERVICE_PORT}",
+        flush=True,
+    )
+    return address, SERVICE_PORT, True
+
+
+def _close_service(zeroconf, service_info):
+    try:
+        if service_info is not None:
+            zeroconf.unregister_service(service_info)
+    except Exception as exc:
+        print(f"[WARN] mDNS unregister failed: {exc}", flush=True)
+    finally:
+        try:
+            zeroconf.close()
+        except Exception as exc:
+            print(f"[WARN] mDNS shutdown failed: {exc}", flush=True)
+
+
+def unregister():
+    """Unregister and close the active mDNS service exactly once."""
+    global _zeroconf, _service_info
+
+    with _lock:
+        zeroconf = _zeroconf
+        service_info = _service_info
+        _zeroconf = None
+        _service_info = None
+
+    if zeroconf is None:
+        return
+
+    _close_service(zeroconf, service_info)
+    print("[INFO] mDNS discovery service unregistered.", flush=True)
+
+
+
+==================== server/history_store.py ====================
+"""Persistent storage for confirmed driver-monitoring events."""
+
+import math
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import config
+
+
+class EventStore:
+    def __init__(self, path=None):
+        self.path = Path(path or config.HISTORY_DB_PATH)
+        self._lock = threading.Lock()
+        self._initialize()
+
+    def _connect(self):
+        connection = sqlite3.connect(self.path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def _initialize(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            connection = self._connect()
+            try:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS drowsiness_events (
+                        event_id TEXT PRIMARY KEY,
+                        episode_id TEXT NOT NULL UNIQUE,
+                        event_type TEXT NOT NULL,
+                        event_description TEXT NOT NULL,
+                        event_date TEXT NOT NULL,
+                        event_time TEXT NOT NULL,
+                        timestamp TEXT NOT NULL,
+                        eye_closure_duration REAL NOT NULL,
+                        ear REAL NOT NULL,
+                        severity TEXT NOT NULL,
+                        status TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS
+                        idx_drowsiness_events_timestamp
+                    ON drowsiness_events(timestamp DESC)
+                    """
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+    def save_drowsiness_event(
+        self,
+        *,
+        episode_id,
+        timestamp,
+        eye_closure_duration,
+        ear,
+    ):
+        duration = float(eye_closure_duration)
+        ear_value = float(ear)
+        if not math.isfinite(duration) or duration <= config.EYE_CLOSED_SECONDS:
+            raise ValueError("Drowsiness event duration must exceed the eye-closure threshold.")
+        if not math.isfinite(ear_value):
+            raise ValueError("Drowsiness event EAR must be finite.")
+        if not isinstance(timestamp, datetime):
+            raise TypeError("Drowsiness event timestamp must be a datetime.")
+        if timestamp.tzinfo is None:
+            raise ValueError("Drowsiness event timestamp must include a timezone.")
+
+        moment = timestamp.astimezone(timezone.utc)
+        local_moment = moment.astimezone()
+        episode_id = str(episode_id or uuid.uuid4())
+        event_id = str(uuid.uuid4())
+        description = (
+            f"Eyes remained closed for {duration:.2f} seconds "
+            f"(EAR {ear_value:.3f})."
+        )
+        severity = "high" if duration >= 5.0 else "moderate"
+        record = {
+            "event_id": event_id,
+            "episode_id": episode_id,
+            "event_type": "Drowsiness",
+            "event_description": description,
+            "event_date": local_moment.strftime("%Y-%m-%d"),
+            "event_time": local_moment.strftime("%H:%M:%S"),
+            "timestamp": moment.isoformat().replace("+00:00", "Z"),
+            "eye_closure_duration": duration,
+            "ear": ear_value,
+            "severity": severity,
+            "status": "confirmed",
+        }
+
+        with self._lock:
+            connection = self._connect()
+            try:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO drowsiness_events (
+                        event_id, episode_id, event_type, event_description,
+                        event_date, event_time, timestamp,
+                        eye_closure_duration, ear, severity, status
+                    ) VALUES (
+                        :event_id, :episode_id, :event_type,
+                        :event_description, :event_date, :event_time,
+                        :timestamp, :eye_closure_duration, :ear, :severity,
+                        :status
+                    )
+                    ON CONFLICT(episode_id) DO NOTHING
+                    """,
+                    record,
+                )
+                connection.commit()
+                saved = connection.execute(
+                    "SELECT * FROM drowsiness_events WHERE episode_id = ?",
+                    (episode_id,),
+                ).fetchone()
+                if saved is None:
+                    raise RuntimeError("Drowsiness event was not persisted.")
+                return dict(saved), cursor.rowcount == 1
+            finally:
+                connection.close()
+
+    def list_drowsiness_events(self, limit=3600):
+        limit = max(1, min(int(limit), 3600))
+        with self._lock:
+            connection = self._connect()
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM drowsiness_events
+                    ORDER BY timestamp DESC, event_id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                return [dict(row) for row in rows]
+            finally:
+                connection.close()
+
+    def count_drowsiness_events(self):
+        with self._lock:
+            connection = self._connect()
+            try:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS count FROM drowsiness_events"
+                ).fetchone()
+                return int(row["count"])
+            finally:
+                connection.close()
+
+
+
+==================== server/geometry.py ====================
+"""Geometric helpers for facial landmark analysis.
+
+Pure functions over landmark positions, so they can be unit tested without a
+camera or a model.
+"""
+
+import math
+
+import cv2
+import numpy as np
+
+# 3D reference points in millimetres for a generic face, used by solvePnP.
+MODEL_POINTS = np.array(
+    [
+        (0.0, 0.0, 0.0),
+        (0.0, -330.0, -65.0),
+        (-225.0, 170.0, -135.0),
+        (225.0, 170.0, -135.0),
+        (-150.0, -150.0, -125.0),
+        (150.0, -150.0, -125.0),
+    ],
+    dtype=np.float64,
+)
+
+MODEL_LANDMARK_INDICES = (1, 152, 33, 263, 61, 291)
+
+LEFT_EYE_CORNERS = (33, 133)
+LEFT_EYE_LIDS = ((160, 144), (158, 153))
+RIGHT_EYE_CORNERS = (362, 263)
+RIGHT_EYE_LIDS = ((385, 380), (387, 373))
+MOUTH_CORNERS = (61, 291)
+MOUTH_LIPS = ((13, 14), (82, 87))
+
+
+def distance(point_a, point_b):
+    return math.hypot(point_a[0] - point_b[0], point_a[1] - point_b[1])
+
+
+def opening_ratio(points, corners, lid_pairs):
+    """Height over width of an eye or mouth aperture."""
+    width = distance(points[corners[0]], points[corners[1]])
+    if width < 1:
+        return 0.0
+    height = sum(distance(points[a], points[b]) for a, b in lid_pairs)
+    return height / (2.0 * width)
+
+
+def eye_ratio(points):
+    left, right = eye_ratios(points)
+    return (left + right) / 2.0
+
+
+def eye_ratios(points):
+    """Return left and right eye aspect ratios separately."""
+    left = opening_ratio(points, LEFT_EYE_CORNERS, LEFT_EYE_LIDS)
+    right = opening_ratio(points, RIGHT_EYE_CORNERS, RIGHT_EYE_LIDS)
+    return left, right
+
+
+def mouth_ratio(points):
+    return opening_ratio(points, MOUTH_CORNERS, MOUTH_LIPS)
+
+
+def head_pose(points, frame_width, frame_height):
+    """Return (yaw, pitch) in degrees, or (None, None) if solvePnP fails."""
+    image_points = np.array(
+        [points[i] for i in MODEL_LANDMARK_INDICES], dtype=np.float64
+    )
+    focal_length = float(frame_width)
+    camera_matrix = np.array(
+        [
+            [focal_length, 0, frame_width / 2.0],
+            [0, focal_length, frame_height / 2.0],
+            [0, 0, 1],
+        ],
+        dtype=np.float64,
+    )
+    distortion = np.zeros((4, 1), dtype=np.float64)
+    try:
+        success, rvec, _ = cv2.solvePnP(
+            MODEL_POINTS,
+            image_points,
+            camera_matrix,
+            distortion,
+            flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if not success:
+            return None, None
+        rotation_matrix, _ = cv2.Rodrigues(rvec)
+        angles, _, _, _, _, _ = cv2.RQDecomp3x3(rotation_matrix)
+        return float(angles[1]), float(angles[0])
+    except cv2.error:
+        return None, None
+
+
+
+==================== server/__init__.py ====================
+"""AUTONOMOUS private camera analysis, detection, event and notification modules."""
+
+
+==================== BACKEND FILE LIST ====================
+.env.example
+.gitignore
+AUTONOMOUS_PI_AUDIT.txt
+Function_Tests/README.md
+Function_Tests/camera_live_test.py
+Function_Tests/camera_test.py
+Function_Tests/driver_monitor.py
+Function_Tests/driver_monitor_backup.py
+Function_Tests/eye_closure_test.py
+Function_Tests/face_detection_test.py
+Function_Tests/face_landmarker.task
+Function_Tests/head_direction_test.py
+Function_Tests/phone_detection_test.py
+Function_Tests/test_camera_source.py
+Function_Tests/test_detection_math.py
+Function_Tests/test_driodcam.py
+Function_Tests/test_monitor_lock.py
+Function_Tests/yawning_test.py
+NOTIFICATIONS_SETUP.md
+README.md
+_cam_probe.py
+_cam_probe_out.txt
+api_server.py
+api_server_backup.py
+data/README.md
+models/README.md
+requirements.txt
+server/__init__.py
+server/auto_backend.py
+server/camera.py
+server/config.py
+server/discovery.py
+server/events.py
+server/frame_hub.py
+server/geometry.py
+server/hardware.py
+server/history_store.py
+server/monitor_lock.py
+server/notifications.py
+server/overlay.py
+server/placeholder.py
+server/start_autonomous.bat
+server/stream.py
+server/updated_detector.py
+server/worker.py
+src/main.py
+start_autonomous.bat
+yolo11n.pt

@@ -1,0 +1,1540 @@
+
+==================== api_server.py ====================
+"""AUTONOMOUS driver safety API. Camera frames are processed locally, never streamed."""
+import asyncio
+import ipaddress
+import math
+from contextlib import asynccontextmanager
+from datetime import datetime,timezone
+from typing import Optional
+from dotenv import load_dotenv
+load_dotenv()  # Read private Twilio credentials from the project .env file.
+from fastapi import FastAPI,WebSocket,WebSocketDisconnect,HTTPException,Query,Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel,Field
+from server import events,notifications,discovery,config
+from server.worker import AnalysisWorker,CaptureWorker,get_runtime_state
+capture_worker=CaptureWorker(); analysis_worker=AnalysisWorker(capture_worker,on_event=events.broadcast)
+_external_monitor_claimed=config.EXTERNAL_MONITOR_MODE
+_CORS_ORIGIN_REGEX=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+class ContactRequest(BaseModel):
+    phone_number:str=Field(...,description='International format, e.g. +821043842205')
+    enabled:bool=True
+class MonitoringSample(BaseModel):
+    timestamp:datetime
+    face_detected:bool
+    eye_landmarks_available:bool
+    left_ear:Optional[float]=None
+    right_ear:Optional[float]=None
+    eye_signal:Optional[float]=None
+    ear:Optional[float]=None
+    eye_closure_duration:float=Field(default=0.0,ge=0.0)
+    drowsiness_detected:bool=False
+    distraction_detected:bool=False
+    face_box:Optional[tuple[int,int,int,int]]=None
+    head_pose:Optional[dict[str,float]]=None
+    detection_status:Optional[str]=None
+    eye_closure_episode_id:Optional[str]=None
+    phone_detected:bool=False
+    phone_confidence:Optional[float]=Field(default=None,ge=0.0,le=1.0)
+    phone_box:Optional[tuple[int,int,int,int]]=None
+
+def _require_loopback(request:Request):
+    client=request.client
+    try:
+        is_loopback=client is not None and ipaddress.ip_address(client.host).is_loopback
+    except ValueError:
+        is_loopback=False
+    if not is_loopback:
+        raise HTTPException(status_code=403,detail='This internal endpoint is restricted to this computer.')
+
+async def refresh_discovery():
+    loop=asyncio.get_running_loop()
+    while True:
+        await asyncio.sleep(15)
+        try:
+            await loop.run_in_executor(None,discovery.register)
+        except Exception as exc:
+            print(f'[WARN] mDNS refresh could not complete: {exc}',flush=True)
+
+@asynccontextmanager
+async def lifespan(app):
+    events.bind_loop(asyncio.get_running_loop())
+    loop=asyncio.get_running_loop()
+    try:
+        await loop.run_in_executor(None, discovery.register)
+    except Exception as exc:
+        print(f'[WARN] mDNS startup could not complete: {exc}',flush=True)
+    discovery_task=asyncio.create_task(refresh_discovery())
+    if config.EXTERNAL_MONITOR_MODE:
+        print('[INFO] External monitor mode: backend will not open a camera.',flush=True)
+    else:
+        print('[INFO] Starting private camera-to-AI pipeline...',flush=True)
+        capture_worker.start()
+        analysis_worker.start()
+    try: yield
+    finally:
+        discovery_task.cancel()
+        try:
+            await discovery_task
+        except asyncio.CancelledError:
+            pass
+        if not config.EXTERNAL_MONITOR_MODE:
+            analysis_worker.stop()
+            capture_worker.stop()
+            analysis_worker.join(timeout=2.0)
+            capture_worker.join(timeout=2.0)
+        try:
+            await loop.run_in_executor(None, discovery.unregister)
+        except Exception as exc:
+            print(f'[WARN] mDNS shutdown could not complete: {exc}',flush=True)
+        print('[INFO] Pipeline stopped.',flush=True)
+app=FastAPI(title='AUTONOMOUS Driver Safety API',version='3.0.0',lifespan=lifespan)
+app.add_middleware(CORSMiddleware,allow_origins=[],allow_origin_regex=_CORS_ORIGIN_REGEX,allow_credentials=True,allow_methods=['*'],allow_headers=['*'])
+def status_payload():
+    state=get_runtime_state()
+    monitoring=events.get_monitoring_state()
+    external_monitor_online=monitoring['camera_active']
+    backend_camera_online=state['camera_online'] and not _external_monitor_claimed
+    camera_online=backend_camera_online or external_monitor_online
+    ai_engine_ready=(analysis_worker.ready and not _external_monitor_claimed) or external_monitor_online
+    return {
+        'status':'ok' if camera_online and ai_engine_ready else 'degraded',
+        'connection':'active',
+        'camera':'online' if camera_online else 'offline',
+        'camera_display':False,
+        'ai_engine':'ready' if ai_engine_ready else 'not_ready',
+        'source':state['source'] if backend_camera_online else (
+            'external monitor process' if monitoring['camera_active'] else state['source']
+        ),
+        'camera_owner':'external_monitor' if _external_monitor_claimed else 'backend',
+        'detail':state['detail'] if backend_camera_online else (
+            'Receiving timestamped detector samples from the local monitor process.'
+            if monitoring['camera_active'] else state['detail']
+        ),
+        'fps':state['fps'],
+        'websocket_clients':events.connection_count(),
+        'latest_event':events.get_latest_event(),
+        'face_detected':monitoring['face_detected'],
+        'face_box':monitoring['face_box'],
+        'face_confidence':monitoring['face_confidence'],
+        'eye_landmarks_available':monitoring['eye_landmarks_available'],
+        'left_ear':monitoring['left_ear'],
+        'right_ear':monitoring['right_ear'],
+        'eye_signal':monitoring['eye_signal'],
+        'ear':monitoring['eye_signal'],
+        'eye_closure_duration':monitoring['eye_closure_duration'],
+        'drowsiness_detected':monitoring['drowsiness_detected'],
+        'drowsiness_count':monitoring['drowsiness_count'],
+        'distraction_detected':monitoring['distraction_detected'],
+        'distraction_count':monitoring['distraction_count'],
+        'phone_detected':monitoring['phone_detected'],
+        'phone_confidence':monitoring['phone_confidence'],
+        'phone_box':monitoring['phone_box'],
+        'head_pose':monitoring['head_pose'],
+        'detection_status':monitoring['detection_status'],
+        'emergency_contact_configured':bool(notifications.get_contact().get('enabled')),
+        'timestamp':monitoring['timestamp'] or datetime.now(timezone.utc).isoformat()
+    }
+@app.get('/')
+def home(): return {'status':'connected','device':'AUTONOMOUS','message':'AI monitoring active. Camera frames are processed locally and never streamed.','endpoints':['/health','/status','/history','/emergency-contact','/ws/events']}
+@app.get('/health')
+def health(): return status_payload()
+@app.get('/status')
+def status(): return status_payload()
+@app.get('/history')
+def history(limit:int=Query(default=120,ge=1,le=3600)):
+    data=events.get_history(limit)
+    monitoring=events.get_monitoring_state()
+    saved_events=[]
+    for record in events.get_saved_drowsiness_events(limit):
+        saved_events.append({
+            **record,
+            'type':'detection_confirmed',
+            'event':record['event_type'],
+            'duration':record['eye_closure_duration'],
+            'confirmed':record['status']=='confirmed',
+            'details':record['event_description'],
+        })
+    return {
+        'count':len(data),
+        'drowsiness_count':events.get_drowsiness_count(),
+        'distraction_count':monitoring['distraction_count'],
+        'data':data,
+        'events':saved_events
+    }
+@app.post('/internal/monitoring')
+def ingest_monitoring(payload:MonitoringSample,request:Request):
+    _require_loopback(request)
+    ear=payload.ear if payload.ear is not None else payload.eye_signal
+    if ear is not None and not math.isfinite(ear):
+        raise HTTPException(status_code=422,detail='EAR measurements must be finite numbers.')
+    eye_measurements=(payload.left_ear,payload.right_ear)
+    if any(value is not None and not math.isfinite(value) for value in eye_measurements):
+        raise HTTPException(status_code=422,detail='Eye measurements must be finite numbers.')
+    if payload.eye_landmarks_available and ear is None:
+        raise HTTPException(status_code=422,detail='Valid eye landmarks require a measured EAR value.')
+    if payload.eye_landmarks_available and any(value is None for value in eye_measurements):
+        raise HTTPException(status_code=422,detail='Valid eye landmarks require left and right EAR values.')
+    if not payload.eye_landmarks_available and ear is not None:
+        raise HTTPException(status_code=422,detail='EAR cannot be supplied when eye landmarks are unavailable.')
+    if payload.eye_landmarks_available and not payload.face_detected:
+        raise HTTPException(status_code=422,detail='Eye landmarks require a detected face.')
+    if payload.timestamp.tzinfo is None:
+        raise HTTPException(status_code=422,detail='Detection timestamps must include a timezone.')
+    sample_time=payload.timestamp.astimezone(timezone.utc)
+    sample_age=(datetime.now(timezone.utc)-sample_time).total_seconds()
+    if sample_age < -5.0 or sample_age > 5.0:
+        raise HTTPException(status_code=422,detail='Detection sample timestamp is stale or in the future.')
+    timestamp=sample_time.isoformat().replace('+00:00','Z')
+    event=payload.model_dump()
+    event.update({
+        'type':'eye_signal' if ear is not None else 'monitoring_update',
+        'timestamp':timestamp,
+        'eye_signal':ear,
+        'ear':ear,
+        'camera_active':True,
+        'face_confidence':None,
+        'detection_status':payload.detection_status or (
+            'drowsiness_and_distraction' if payload.drowsiness_detected and payload.distraction_detected
+            else 'drowsiness' if payload.drowsiness_detected
+            else 'distraction' if payload.distraction_detected
+            else 'face_missing' if not payload.face_detected
+            else 'eyes_unavailable' if not payload.eye_landmarks_available
+            else 'monitoring'
+        ),
+    })
+    events.broadcast(event,source='external')
+    state=events.get_monitoring_state()
+    return {'accepted':True,'timestamp':state['timestamp'],'face_detected':state['face_detected']}
+@app.post('/internal/monitoring/claim')
+def claim_external_monitor(request:Request):
+    global _external_monitor_claimed
+    _require_loopback(request)
+    if not _external_monitor_claimed:
+        analysis_worker.stop()
+        capture_worker.stop()
+        if analysis_worker.is_alive():
+            analysis_worker.join(timeout=3.0)
+        if capture_worker.is_alive():
+            capture_worker.join(timeout=3.0)
+        if analysis_worker.is_alive() or capture_worker.is_alive():
+            raise HTTPException(status_code=503,detail='Backend camera workers did not stop cleanly.')
+        _external_monitor_claimed=True
+        print('[INFO] Camera ownership handed to the external monitor process.',flush=True)
+    return {'accepted':True,'camera_owner':'external_monitor'}
+@app.get('/emergency-contact')
+def read_contact(): return notifications.get_contact()
+@app.post('/emergency-contact')
+def set_contact(payload:ContactRequest):
+    try: return {'saved':True,'contact':notifications.save_contact(payload.phone_number,payload.enabled)}
+    except ValueError as exc: raise HTTPException(status_code=400,detail=str(exc))
+@app.websocket('/ws/events')
+async def websocket_endpoint(websocket:WebSocket):
+    await websocket.accept()
+    events.register(websocket)
+    print(f'[INFO] Flutter WebSocket connected. clients={events.connection_count()}',flush=True)
+    try:
+        latest_event=events.get_latest_event()
+        if latest_event:
+            await websocket.send_json(latest_event)
+        while True:
+            await asyncio.sleep(20)
+            await websocket.send_json({'type':'ping'})
+    except (WebSocketDisconnect,OSError,RuntimeError):
+        pass
+    finally: events.unregister(websocket)
+    print(f'[INFO] Flutter WebSocket disconnected. clients={events.connection_count()}',flush=True)
+if __name__=='__main__':
+    import uvicorn; uvicorn.run(app,host='0.0.0.0',port=8000)
+
+
+
+==================== main.py ====================
+FILE NOT FOUND
+
+
+==================== server/events.py ====================
+"""Send detection events to connected Flutter clients and emergency contact."""
+
+import asyncio
+import json
+import math
+import threading
+import time
+import uuid
+from collections import deque
+from datetime import datetime, timedelta, timezone
+
+from . import config, hardware, notifications
+from .history_store import EventStore
+
+_event_store = EventStore()
+_connections = set()
+_loop = None
+_lock = threading.Lock()
+_latest_event = None
+_latest_lock = threading.Lock()
+_monitoring_lock = threading.Lock()
+_history = deque(maxlen=3600)
+_external_source_last_seen = 0.0
+_external_source_timeout = 2.0
+_history_window = timedelta(seconds=60)
+_monitoring_state = {
+    "face_detected": False,
+    "face_box": None,
+    "face_confidence": None,
+    "eye_landmarks_available": False,
+    "left_ear": None,
+    "right_ear": None,
+    "eye_signal": None,
+    "eye_closure_duration": 0.0,
+    "drowsiness_detected": False,
+    "drowsiness_count": _event_store.count_drowsiness_events(),
+    "eye_closure_episode_id": None,
+    "distraction_detected": False,
+    "distraction_count": 0,
+    "phone_detected": False,
+    "phone_confidence": None,
+    "phone_box": None,
+    "head_pose": None,
+    "camera_active": False,
+    "timestamp": None,
+    "detection_status": "starting",
+}
+
+
+def bind_loop(loop):
+    global _loop
+    _loop = loop
+
+
+def register(ws):
+    with _lock:
+        _connections.add(ws)
+
+
+def unregister(ws):
+    with _lock:
+        _connections.discard(ws)
+
+
+def connection_count():
+    with _lock:
+        return len(_connections)
+
+
+def get_latest_event():
+    with _latest_lock:
+        return None if _latest_event is None else dict(_latest_event)
+
+
+def get_monitoring_state():
+    with _monitoring_lock:
+        return dict(_monitoring_state)
+
+
+def configure_event_store(store):
+    """Replace the persistent store and synchronize the displayed count."""
+    global _event_store
+    with _monitoring_lock:
+        _event_store = store
+        _monitoring_state["drowsiness_count"] = store.count_drowsiness_events()
+
+
+def get_history(limit=120):
+    with _monitoring_lock:
+        _prune_history()
+        return [dict(item) for item in list(_history)[-limit:]]
+
+
+def get_saved_drowsiness_events(limit=3600):
+    return _event_store.list_drowsiness_events(limit)
+
+
+def get_drowsiness_count():
+    return _event_store.count_drowsiness_events()
+
+
+def _prune_history():
+    cutoff = datetime.now(timezone.utc) - _history_window
+    while _history:
+        timestamp = _history[0].get("timestamp")
+        try:
+            sample_time = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except (AttributeError, TypeError, ValueError):
+            _history.popleft()
+            continue
+        if sample_time >= cutoff:
+            break
+        _history.popleft()
+
+
+def clear_latest_event():
+    global _latest_event
+    with _latest_lock:
+        _latest_event = None
+
+
+def broadcast(event, source="internal"):
+    global _monitoring_state, _external_source_last_seen
+    payload = dict(event)
+    timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    payload.setdefault("timestamp", timestamp)
+    confirmed_event = None
+    phone_alert = None
+
+    with _monitoring_lock:
+        now = time.monotonic()
+        if source == "external":
+            _external_source_last_seen = now
+        elif now - _external_source_last_seen < _external_source_timeout:
+            return
+
+        if payload.get("type") in ("eye_signal", "monitoring_update"):
+            ear = payload.get("ear")
+            if ear is None:
+                ear = payload.get("eye_signal")
+            try:
+                ear = float(ear)
+                valid_ear = math.isfinite(ear)
+            except (TypeError, ValueError):
+                ear = None
+                valid_ear = False
+            try:
+                closure_duration = float(payload.get("eye_closure_duration") or 0.0)
+            except (TypeError, ValueError):
+                closure_duration = 0.0
+            if not math.isfinite(closure_duration):
+                closure_duration = 0.0
+            drowsiness_detected = bool(
+                payload.get("drowsiness_detected")
+                and payload.get("face_detected")
+                and payload.get("eye_landmarks_available")
+                and valid_ear
+                and closure_duration > config.EYE_CLOSED_SECONDS
+            )
+            distraction_detected = bool(payload.get("distraction_detected"))
+            phone_detected = bool(payload.get("phone_detected"))
+            if phone_detected and not _monitoring_state["phone_detected"]:
+                phone_alert = {
+                    "type": "detection_alert",
+                    "event": "Phone detected",
+                    "status": "active",
+                    "confirmed": False,
+                    "details": "YOLO detected a phone object; this does not confirm phone use.",
+                    "timestamp": payload["timestamp"],
+                    "phone_detected": True,
+                    "phone_confidence": payload.get("phone_confidence"),
+                    "phone_box": payload.get("phone_box"),
+                }
+            was_drowsy = _monitoring_state["drowsiness_detected"]
+            episode_id = payload.get("eye_closure_episode_id")
+            if drowsiness_detected:
+                episode_id = str(
+                    episode_id
+                    or _monitoring_state["eye_closure_episode_id"]
+                    or uuid.uuid4()
+                )
+                if not was_drowsy:
+                    try:
+                        event_time = datetime.fromisoformat(
+                            payload["timestamp"].replace("Z", "+00:00")
+                        )
+                    except (KeyError, AttributeError, TypeError, ValueError):
+                        event_time = datetime.now(timezone.utc)
+                    record, inserted = _event_store.save_drowsiness_event(
+                        episode_id=episode_id,
+                        timestamp=event_time,
+                        eye_closure_duration=closure_duration,
+                        ear=ear,
+                    )
+                    if inserted:
+                        confirmed_event = {
+                            "type": "detection_confirmed",
+                            "event": record["event_type"],
+                            "status": record["status"],
+                            "confirmed": True,
+                            "event_id": record["event_id"],
+                            "episode_id": record["episode_id"],
+                            "event_description": record["event_description"],
+                            "duration": record["eye_closure_duration"],
+                            "ear": record["ear"],
+                            "severity": record["severity"],
+                            "timestamp": record["timestamp"],
+                            "details": record["event_description"],
+                        }
+                drowsiness_count = _event_store.count_drowsiness_events()
+            else:
+                episode_id = None
+                drowsiness_count = _event_store.count_drowsiness_events()
+            if distraction_detected and not _monitoring_state["distraction_detected"]:
+                _monitoring_state["distraction_count"] += 1
+            _monitoring_state["drowsiness_count"] = drowsiness_count
+            payload["drowsiness_detected"] = drowsiness_detected
+            payload["drowsiness_count"] = drowsiness_count
+            payload["distraction_count"] = _monitoring_state["distraction_count"]
+            payload["eye_closure_episode_id"] = episode_id
+            _monitoring_state = {
+                **_monitoring_state,
+                "face_detected": bool(payload.get("face_detected")),
+                "face_box": payload.get("face_box"),
+                "face_confidence": payload.get("face_confidence"),
+                "eye_landmarks_available": bool(
+                    payload.get("eye_landmarks_available")
+                ),
+                "left_ear": payload.get("left_ear"),
+                "right_ear": payload.get("right_ear"),
+                "eye_signal": payload.get("eye_signal"),
+                "eye_closure_duration": closure_duration,
+                "drowsiness_detected": drowsiness_detected,
+                "eye_closure_episode_id": episode_id,
+                "distraction_detected": distraction_detected,
+                "phone_detected": phone_detected,
+                "phone_confidence": payload.get("phone_confidence"),
+                "phone_box": payload.get("phone_box"),
+                "head_pose": payload.get("head_pose"),
+                "camera_active": bool(payload.get("camera_active")),
+                "timestamp": payload["timestamp"],
+                "detection_status": payload.get("detection_status", "monitoring"),
+            }
+            hardware.update_alert(
+                drowsiness=drowsiness_detected,
+                distraction=distraction_detected,
+                phone=phone_detected,
+            )
+            _history.append(dict(payload))
+            _prune_history()
+        elif payload.get("type") in ("detection_alert", "detection_confirmed"):
+            for key in (
+                "face_detected",
+                "face_box",
+                "face_confidence",
+                "eye_landmarks_available",
+                "left_ear",
+                "right_ear",
+                "eye_signal",
+                "eye_closure_duration",
+                "drowsiness_detected",
+                "drowsiness_count",
+                "distraction_detected",
+                "distraction_count",
+                "phone_detected",
+                "phone_confidence",
+                "phone_box",
+                "head_pose",
+                "camera_active",
+                "detection_status",
+            ):
+                payload.setdefault(key, _monitoring_state[key])
+            _history.append(dict(payload))
+            _prune_history()
+
+    if confirmed_event is not None:
+        broadcast(confirmed_event, source=source)
+    if phone_alert is not None:
+        broadcast(phone_alert, source=source)
+
+    if (
+        payload.get("type") == "detection_confirmed"
+        and payload.get("confirmed") is True
+        and payload.get("event") == "Drowsiness"
+    ):
+        notifications.handle_detection_event(payload)
+
+    if payload.get("event") == "Drowsiness" and payload.get("type") in (
+        "detection_alert",
+        "detection_confirmed",
+    ):
+        global _latest_event
+        with _latest_lock:
+            _latest_event = dict(payload)
+
+    if payload.get("type") in ("eye_signal", "monitoring_update"):
+        print(
+            "[EVENT] %s camera=%s face=%s eye_landmarks=%s eye_valid=%s "
+            "eye_signal=%s closure=%.2fs drowsiness=%s (%s) "
+            "distraction=%s (%s) head_pose=%s status=%s"
+            % (
+                payload["type"],
+                payload.get("camera_active", False),
+                payload.get("face_detected", False),
+                payload.get("eye_landmarks_available", False),
+                payload.get("eye_signal") is not None,
+                payload.get("eye_signal"),
+                float(payload.get("eye_closure_duration") or 0.0),
+                payload.get("drowsiness_detected", False),
+                payload.get("drowsiness_count", 0),
+                payload.get("distraction_detected", False),
+                payload.get("distraction_count", 0),
+                payload.get("head_pose"),
+                payload.get("detection_status", "unknown"),
+            ),
+            flush=True,
+        )
+    else:
+        print(
+            "[EVENT] " + str(payload.get("type")) + " "
+            + str(payload.get("event")) + " duration="
+            + str(payload.get("duration")),
+            flush=True,
+        )
+
+    if _loop is None:
+        return
+
+    with _lock:
+        clients = list(_connections)
+
+    for ws in clients:
+        try:
+            future = asyncio.run_coroutine_threadsafe(ws.send_text(json.dumps(payload)), _loop)
+
+            def remove_failed_client(completed, client=ws):
+                try:
+                    completed.result()
+                except Exception:
+                    with _lock:
+                        _connections.discard(client)
+
+            future.add_done_callback(remove_failed_client)
+        except Exception:
+            with _lock:
+                _connections.discard(ws)
+
+
+
+==================== server/updated_detector.py ====================
+"""Driver state analysis: face landmarks, eye/mouth geometry and phone detection.
+
+The detector owns all temporal state (how long the eyes have been closed, when
+calibration started, whether the head is turned) and returns a plain result
+object. It never touches the network, so the capture loop stays simple.
+"""
+
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+import cv2
+import mediapipe as mp
+import numpy as np
+
+from . import config, geometry
+
+
+@dataclass
+class DetectionResult:
+    found_face: bool = False
+    faces_detected: int = 0
+    face_box: tuple = None
+    face_confidence: float = None
+    left_ear: float = None
+    right_ear: float = None
+    ear: float = None
+    eye_landmarks_available: bool = False
+    eye_closure_duration: float = 0.0
+    eye_closure_episode_id: str = None
+    drowsiness_detected: bool = False
+    distraction_detected: bool = False
+    head_pose: dict = None
+    eye_status: str = "NOT TRACKED"
+    mouth_status: str = "NOT TRACKED"
+    head_status: str = "NOT TRACKED"
+    phone_detected: bool = False
+    phone_confidence: float = None
+    phone_box: tuple = None
+    alerts: list = field(default_factory=list)
+    events: list = field(default_factory=list)
+
+
+class DriverDetector:
+    def __init__(self, use_phone_model=True):
+        self._face_model = None
+        self._phone_model = None
+        self._use_phone_model = use_phone_model
+        self._frame_count = 0
+        self._last_timestamp_ms = -1
+        self._start = time.perf_counter()
+
+        # Temporal state
+        self._eyes_closed_since = None
+        self._eye_closure_episode_id = None
+        self._mouth_open_since = None
+        self._look_away_since = None
+        self._calibration_start = None
+        self._calibration_samples = []
+        self._neutral_yaw = None
+        self._neutral_pitch = None
+        self._calibrated = False
+        self._last_drowsy_emit = 0.0
+        self._last_yawn_emit = 0.0
+        self._last_distraction_emit = 0.0
+        self._drowsy_alert_sent = False
+        self._drowsy_confirmed_sent = False
+        self._distraction_alert_sent = False
+        self._last_eye_signal_emit = 0.0
+        self._last_drowsy_monitoring_state = False
+        self._phone_detected = False
+        self._phone_confidence = None
+        self._phone_box = None
+
+    # -- lifecycle ------------------------------------------------------
+    def load(self):
+        """Create the models. Returns True when the face model is usable."""
+        if not config.FACE_MODEL_PATH.is_file():
+            return False
+
+        vision = mp.tasks.vision
+        options = vision.FaceLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=str(config.FACE_MODEL_PATH)),
+            running_mode=vision.RunningMode.VIDEO,
+            num_faces=1,
+            min_face_detection_confidence=0.35,
+            min_face_presence_confidence=0.35,
+            min_tracking_confidence=0.35,
+        )
+        self._face_model = vision.FaceLandmarker.create_from_options(options)
+
+        if self._use_phone_model:
+            self._load_phone_model()
+        return True
+
+    def _load_phone_model(self):
+        if not config.YOLO_MODEL_PATH.is_file():
+            return
+        try:
+            from ultralytics import YOLO
+
+            self._phone_model = YOLO(str(config.YOLO_MODEL_PATH))
+        except Exception:
+            self._phone_model = None
+
+    def close(self):
+        if self._face_model is not None:
+            self._face_model.close()
+            self._face_model = None
+
+    @staticmethod
+    def _enhance_low_light(frame):
+        """Improve dim frames while leaving normal-light frames unchanged."""
+        brightness = float(np.mean(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)))
+        if brightness >= 80.0:
+            return frame
+
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        lightness, a_channel, b_channel = cv2.split(lab)
+        clip_limit = 2.0 if brightness >= 45.0 else 3.0
+        clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(8, 8))
+        lightness = clahe.apply(lightness)
+        enhanced = cv2.merge((lightness, a_channel, b_channel))
+        enhanced = cv2.cvtColor(enhanced, cv2.COLOR_LAB2BGR)
+
+        gamma = 0.70 if brightness < 45.0 else 0.82
+        lookup = np.array(
+            [((index / 255.0) ** gamma) * 255.0 for index in range(256)],
+            dtype=np.uint8,
+        )
+        return cv2.LUT(enhanced, lookup)
+
+    # -- main entry point ----------------------------------------------
+    def process(self, frame):
+        result = DetectionResult()
+        self._frame_count += 1
+
+        frame = self._enhance_low_light(frame)
+        height, width = frame.shape[:2]
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+        timestamp_ms = int((time.perf_counter() - self._start) * 1000)
+        timestamp_ms = max(timestamp_ms, self._last_timestamp_ms + 1)
+        self._last_timestamp_ms = timestamp_ms
+
+        found = self._face_model.detect_for_video(mp_image, timestamp_ms)
+        result.faces_detected = len(found.face_landmarks)
+        result.found_face = result.faces_detected > 0
+
+        if result.found_face:
+            landmarks = found.face_landmarks[0]
+            points = [(p.x * width, p.y * height) for p in landmarks]
+            result.face_box = (
+                max(0, min(width - 1, int(min(point[0] for point in points)))),
+                max(0, min(height - 1, int(min(point[1] for point in points)))),
+                max(0, min(width - 1, int(max(point[0] for point in points)))),
+                max(0, min(height - 1, int(max(point[1] for point in points)))),
+            )
+            eye_indices = (
+                *geometry.LEFT_EYE_CORNERS,
+                *(index for pair in geometry.LEFT_EYE_LIDS for index in pair),
+                *geometry.RIGHT_EYE_CORNERS,
+                *(index for pair in geometry.RIGHT_EYE_LIDS for index in pair),
+            )
+            result.eye_landmarks_available = len(points) > max(eye_indices) and all(
+                np.isfinite(points[index]).all() for index in eye_indices
+            )
+            self._analyse_face(points, width, height, result)
+        else:
+            self._reset_tracking_state()
+
+        print(
+            "[FRAME] camera_frame_received=true frame_width=%d frame_height=%d "
+            "faces_detected=%d face_confidence=%s face_box=%s "
+            "eye_landmarks_detected=%s left_ear=%s right_ear=%s "
+            "average_ear=%s drowsiness_detected=%s distraction_detected=%s"
+            % (
+                width,
+                height,
+                result.faces_detected,
+                "unavailable" if result.face_confidence is None else result.face_confidence,
+                result.face_box,
+                result.eye_landmarks_available,
+                result.left_ear if result.left_ear is not None else "unavailable",
+                result.right_ear if result.right_ear is not None else "unavailable",
+                result.ear if result.ear is not None else "unavailable",
+                result.drowsiness_detected,
+                result.distraction_detected,
+            ),
+            flush=True,
+        )
+
+        self._detect_phone(frame, result)
+
+        # Send eye telemetry at approximately 2 Hz, independently of the
+        # detector's processing FPS. The worker forwards result.events to
+        # the WebSocket broadcaster.
+        now = time.perf_counter()
+        if (
+            now - self._last_eye_signal_emit >= 0.5
+            or (
+                result.drowsiness_detected
+                and not self._last_drowsy_monitoring_state
+            )
+        ):
+            timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            detection_status = self._detection_status(result)
+            payload = {
+                "type": "eye_signal" if result.ear is not None else "monitoring_update",
+                "face_detected": result.found_face,
+                "face_box": result.face_box,
+                "face_confidence": result.face_confidence,
+                "eye_landmarks_available": result.eye_landmarks_available,
+                "left_ear": result.left_ear,
+                "right_ear": result.right_ear,
+                "eye_signal": result.ear,
+                "ear": result.ear,
+                "eye_threshold": config.EYE_THRESHOLD,
+                "eye_closure_duration": round(result.eye_closure_duration, 3),
+                "eye_closure_episode_id": result.eye_closure_episode_id,
+                "drowsiness_detected": result.drowsiness_detected,
+                "distraction_detected": result.distraction_detected,
+                "head_pose": result.head_pose,
+                "head_status": result.head_status,
+                "phone_detected": result.phone_detected,
+                "phone_confidence": result.phone_confidence,
+                "phone_box": result.phone_box,
+                "camera_active": True,
+                "timestamp": timestamp,
+                "detection_status": detection_status,
+            }
+            result.events.insert(0, payload)
+            self._last_eye_signal_emit = now
+        self._last_drowsy_monitoring_state = result.drowsiness_detected
+
+        return result
+
+    @staticmethod
+    def _detection_status(result):
+        if result.drowsiness_detected and result.distraction_detected:
+            return "drowsiness_and_distraction"
+        if result.drowsiness_detected:
+            return "drowsiness"
+        if result.distraction_detected:
+            return "distraction"
+        if not result.found_face:
+            return "face_missing"
+        if not result.eye_landmarks_available:
+            return "eyes_unavailable"
+        return "monitoring"
+
+    def _reset_tracking_state(self):
+        self._reset_drowsy_episode()
+        self._eyes_closed_since = None
+        self._eye_closure_episode_id = None
+        self._mouth_open_since = None
+        self._look_away_since = None
+        self._distraction_alert_sent = False
+
+    # -- face analysis --------------------------------------------------
+    def _analyse_face(self, points, width, height, result):
+        now = time.perf_counter()
+        if result.eye_landmarks_available:
+            self._analyse_eyes(points, now, result)
+        else:
+            result.ear = None
+            result.eye_status = "NOT TRACKED"
+            self._eyes_closed_since = None
+            self._eye_closure_episode_id = None
+            self._reset_drowsy_episode()
+        if len(points) > max(geometry.MOUTH_CORNERS + tuple(
+            index for pair in geometry.MOUTH_LIPS for index in pair
+        )):
+            self._analyse_mouth(points, now, result)
+        if len(points) > max(geometry.MODEL_LANDMARK_INDICES):
+            self._analyse_head(points, width, height, now, result)
+
+    def _analyse_eyes(self, points, now, result):
+        left_ratio, right_ratio = geometry.eye_ratios(points)
+        result.left_ear = round(float(left_ratio), 4) if np.isfinite(left_ratio) else None
+        result.right_ear = round(float(right_ratio), 4) if np.isfinite(right_ratio) else None
+        ratio = (left_ratio + right_ratio) / 2.0
+        if not np.isfinite(ratio):
+            ratio = None
+        if ratio is None:
+            result.ear = None
+            result.eye_landmarks_available = False
+            result.eye_status = "NOT TRACKED"
+            result.eye_closure_duration = 0.0
+            result.drowsiness_detected = False
+            self._eyes_closed_since = None
+            self._reset_drowsy_episode()
+            return
+        result.ear = round(float(ratio), 4)
+        if ratio >= config.EYE_THRESHOLD:
+            self._eyes_closed_since = None
+            self._eye_closure_episode_id = None
+            self._reset_drowsy_episode()
+            result.eye_status = f"OPEN {ratio:.2f}"
+            result.eye_closure_duration = 0.0
+            result.drowsiness_detected = False
+            return
+
+        if self._eyes_closed_since is None:
+            self._eyes_closed_since = now
+            self._eye_closure_episode_id = str(uuid.uuid4())
+        closed_for = now - self._eyes_closed_since
+        result.eye_closure_duration = closed_for
+        result.eye_closure_episode_id = self._eye_closure_episode_id
+        result.drowsiness_detected = closed_for > config.EYE_CLOSED_SECONDS
+        result.eye_status = f"CLOSED {closed_for:.1f}s"
+
+        if closed_for > config.EYE_CLOSED_SECONDS:
+            result.alerts.append("POSSIBLE DROWSINESS")
+
+    def _analyse_mouth(self, points, now, result):
+        ratio = geometry.mouth_ratio(points)
+        if ratio <= config.MOUTH_THRESHOLD:
+            self._mouth_open_since = None
+            result.mouth_status = f"NORMAL {ratio:.2f}"
+            return
+
+        if self._mouth_open_since is None:
+            self._mouth_open_since = now
+        open_for = now - self._mouth_open_since
+        result.mouth_status = f"OPEN {open_for:.1f}s"
+
+        if open_for < config.YAWN_SECONDS:
+            return
+
+        result.alerts.append("POSSIBLE YAWN")
+        if open_for >= config.DROWSY_EVENT_DURATION and self._cooldown_passed(
+            self._last_yawn_emit, now
+        ):
+            self._last_yawn_emit = now
+            result.events.append(
+                {
+                    "event": "Yawning",
+                    "duration": round(open_for, 1),
+                    "details": f"Sustained yawning for {open_for:.1f}s",
+                }
+            )
+
+    def _analyse_head(self, points, width, height, now, result):
+        yaw, pitch = geometry.head_pose(points, width, height)
+        if yaw is None:
+            result.head_status = "NOT TRACKED"
+            result.head_pose = None
+            result.distraction_detected = False
+            return
+        result.head_pose = {"yaw": round(yaw, 2), "pitch": round(pitch, 2)}
+
+        if self._calibration_start is None:
+            self._calibration_start = now
+
+        if not self._calibrated:
+            if now - self._calibration_start < 2.0:
+                self._calibration_samples.append((yaw, pitch))
+                result.head_status = "CALIBRATING"
+                return
+            if not self._calibration_samples:
+                result.head_status = "CALIBRATING"
+                return
+            self._neutral_yaw = float(np.mean([s[0] for s in self._calibration_samples]))
+            self._neutral_pitch = float(np.mean([s[1] for s in self._calibration_samples]))
+            self._calibrated = True
+
+        delta_yaw = yaw - self._neutral_yaw
+        delta_pitch = pitch - self._neutral_pitch
+        result.head_pose.update(
+            {"yaw_delta": round(delta_yaw, 2), "pitch_delta": round(delta_pitch, 2)}
+        )
+        looking_away = (
+            abs(delta_yaw) > config.YAW_THRESHOLD
+            or abs(delta_pitch) > config.PITCH_THRESHOLD
+        )
+
+        if not looking_away:
+            self._look_away_since = None
+            self._distraction_alert_sent = False
+            result.distraction_detected = False
+            result.head_status = "FORWARD"
+            return
+
+        if self._look_away_since is None:
+            self._look_away_since = now
+        away_for = now - self._look_away_since
+        result.distraction_detected = away_for >= config.DISTRACTION_SECONDS
+        result.head_status = f"AWAY {away_for:.1f}s"
+
+        if away_for < config.DISTRACTION_SECONDS:
+            return
+
+        result.alerts.append("HEAD TURN DISTRACTION")
+        if not self._distraction_alert_sent:
+            self._distraction_alert_sent = True
+            result.events.append(
+                {
+                    "type": "detection_alert",
+                    "event": "Distraction",
+                    "status": "active",
+                    "confirmed": False,
+                    "duration": round(away_for, 1),
+                    "details": "Sustained head turn",
+                }
+            )
+        if away_for >= config.DROWSY_EVENT_DURATION and self._cooldown_passed(
+            self._last_distraction_emit, now
+        ):
+            self._last_distraction_emit = now
+            result.events.append(
+                {
+                    "type": "detection_confirmed",
+                    "event": "Head turn distraction",
+                    "status": "confirmed",
+                    "confirmed": True,
+                    "duration": round(away_for, 1),
+                    "details": f"Looking away for {away_for:.1f}s",
+                }
+            )
+
+    # -- phone detection ------------------------------------------------
+    def _detect_phone(self, frame, result):
+        if self._phone_model is None:
+            self._phone_detected = False
+            self._phone_confidence = None
+            self._phone_box = None
+            return
+        if self._frame_count % config.PHONE_EVERY_N_FRAMES != 0:
+            result.phone_detected = self._phone_detected
+            result.phone_confidence = self._phone_confidence
+            result.phone_box = self._phone_box
+            return
+
+        try:
+            predictions = self._phone_model.predict(
+                frame, verbose=False, conf=config.PHONE_CONFIDENCE, imgsz=640
+            )
+        except Exception as exc:
+            print("[WARN] Phone detector error: " + repr(exc), flush=True)
+            result.phone_detected = self._phone_detected
+            result.phone_confidence = self._phone_confidence
+            result.phone_box = self._phone_box
+            return
+
+        detection = None
+        if predictions and predictions[0].boxes is not None:
+            for box in predictions[0].boxes:
+                if int(box.cls[0].item()) != config.PHONE_CLASS_ID:
+                    continue
+                confidence = float(box.conf[0].item())
+                if confidence < config.PHONE_CONFIDENCE:
+                    continue
+                detection = (
+                    confidence,
+                    tuple(int(v) for v in box.xyxy[0].tolist()),
+                )
+                break
+
+        self._phone_detected = detection is not None
+        self._phone_confidence = detection[0] if detection else None
+        self._phone_box = detection[1] if detection else None
+        result.phone_detected = self._phone_detected
+        result.phone_confidence = self._phone_confidence
+        result.phone_box = self._phone_box
+
+        if result.phone_detected:
+            result.alerts.append("PHONE DETECTED")
+
+    @staticmethod
+    def _cooldown_passed(last_emit, now):
+        return (now - last_emit) > config.EVENT_COOLDOWN_SECONDS
+
+    def _reset_drowsy_episode(self):
+        """Reset the drowsiness detection state."""
+        self._drowsy_alert_sent = False
+        self._drowsy_confirmed_sent = False
+        self._eye_closure_episode_id = None
+
+
+
+==================== server/hardware.py ====================
+"""Raspberry Pi buzzer and RGB LED hardware controller."""
+
+import os
+import atexit
+
+BUZZER_PINS = (26, 16, 23)
+LED_PINS = {"red": 17, "green": 27, "blue": 22}
+
+
+class HardwareController:
+    def __init__(self):
+        self._enabled = False
+        self._buzzers = []
+        self._rgb_led = None
+        self._last_alert = (False, False, False)
+
+        enabled = os.environ.get("AUTONOMOUS_BUZZER_ENABLED", "0").strip().lower()
+        if enabled not in {"1", "true", "yes", "on"}:
+            return
+
+        try:
+            from gpiozero import OutputDevice, RGBLED
+
+            active_high = os.environ.get("AUTONOMOUS_BUZZER_ACTIVE_HIGH", "1").strip().lower() in {
+                "1", "true", "yes", "on"
+            }
+            pins = (
+                int(os.environ.get("AUTONOMOUS_BUZZER_1_PIN", "26")),
+                int(os.environ.get("AUTONOMOUS_BUZZER_2_PIN", "16")),
+                int(os.environ.get("AUTONOMOUS_BUZZER_3_PIN", "23")),
+            )
+            self._buzzers = [
+                OutputDevice(pin, active_high=active_high, initial_value=False)
+                for pin in pins
+            ]
+
+            common_cathode = os.environ.get("AUTONOMOUS_RGB_COMMON_CATHODE", "1").strip().lower() in {
+                "1", "true", "yes", "on"
+            }
+            self._rgb_led = RGBLED(
+                red=int(os.environ.get("AUTONOMOUS_LED_RED_PIN", "17")),
+                green=int(os.environ.get("AUTONOMOUS_LED_GREEN_PIN", "27")),
+                blue=int(os.environ.get("AUTONOMOUS_LED_BLUE_PIN", "22")),
+                active_high=common_cathode,
+            )
+            self._enabled = True
+            self._last_alert = (True, True, True)
+            self.set_clear()
+            print("[INFO] Raspberry Pi buzzer and RGB LED controller enabled.", flush=True)
+        except Exception as exc:
+            print("[WARN] Could not initialize Raspberry Pi hardware: %s" % exc, flush=True)
+            self._enabled = False
+
+    def update_alert(self, drowsiness=False, distraction=False, phone=False):
+        state = (bool(drowsiness), bool(distraction), bool(phone))
+        if not self._enabled or state == self._last_alert:
+            return
+
+        self._last_alert = state
+        hazard_active = any(state)
+        for buzzer in self._buzzers:
+            buzzer.on() if hazard_active else buzzer.off()
+
+        if not hazard_active:
+            self._rgb_led.color = (0.0, 1.0, 0.0)
+        elif drowsiness:
+            self._rgb_led.color = (1.0, 0.0, 0.0)
+        elif phone:
+            self._rgb_led.color = (0.0, 0.0, 1.0)
+        else:
+            self._rgb_led.color = (1.0, 0.4, 0.0)
+
+    def set_clear(self):
+        self.update_alert(False, False, False)
+
+    def close(self):
+        if not self._enabled:
+            return
+        for buzzer in self._buzzers:
+            buzzer.off()
+        if self._rgb_led is not None:
+            self._rgb_led.off()
+        for buzzer in self._buzzers:
+            buzzer.close()
+        if self._rgb_led is not None:
+            self._rgb_led.close()
+        self._enabled = False
+
+
+_controller = HardwareController()
+atexit.register(_controller.close)
+
+
+def update_alert(drowsiness=False, distraction=False, phone=False):
+    _controller.update_alert(drowsiness=drowsiness, distraction=distraction, phone=phone)
+
+
+def close_hardware():
+    _controller.close()
+
+
+
+==================== server/notifications.py ====================
+"""Emergency SMS and voice-call delivery through Twilio."""
+import json, os, threading, urllib.parse, urllib.request, base64
+from pathlib import Path
+from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+ROOT=Path(__file__).resolve().parent.parent
+CONTACT_FILE=ROOT/'data'/'emergency_contact.json'
+_pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='emergency-alert'); _lock=threading.Lock(); _last={}
+COOLDOWN=int(os.getenv('AUTONOMOUS_ALERT_COOLDOWN','300'))
+def get_contact():
+    try: return json.loads(CONTACT_FILE.read_text(encoding='utf-8'))
+    except (OSError,ValueError): return {'phone_number':'','enabled':False}
+def save_contact(number,enabled=True):
+    number=(number or '').strip()
+    if enabled and (not number.startswith('+') or not number[1:].isdigit() or len(number)<8): raise ValueError('Enter a valid international number, e.g. +821012345678.')
+    CONTACT_FILE.parent.mkdir(parents=True,exist_ok=True); data={'phone_number':number,'enabled':bool(enabled)}; CONTACT_FILE.write_text(json.dumps(data,indent=2),encoding='utf-8'); return data
+def _post(resource,fields):
+    sid=os.getenv('TWILIO_ACCOUNT_SID','').strip(); token=os.getenv('TWILIO_AUTH_TOKEN','').strip(); sender=os.getenv('TWILIO_PHONE_NUMBER','').strip()
+    if not sid or not token or not sender: raise RuntimeError('Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_PHONE_NUMBER.')
+    url=f'https://api.twilio.com/2010-04-01/Accounts/{sid}/{resource}'; req=urllib.request.Request(url,data=urllib.parse.urlencode(fields).encode(),method='POST'); req.add_header('Authorization','Basic '+base64.b64encode(f'{sid}:{token}'.encode()).decode()); req.add_header('Content-Type','application/x-www-form-urlencoded')
+    with urllib.request.urlopen(req,timeout=15) as response: return response.read().decode()
+def handle_detection_event(event):
+    if (
+        event.get('type') != 'detection_confirmed'
+        or event.get('confirmed') is not True
+        or event.get('event') != 'Drowsiness'
+    ):
+        return
+
+    contact=get_contact()
+    if not contact.get('enabled') or not contact.get('phone_number'): print('[WARN] No emergency contact enabled.',flush=True); return
+    number=contact['phone_number']; kind=str(event.get('event','Driver safety alert')); details=str(event.get('details','Unsafe driving behaviour detected.')); timestamp=event.get('timestamp') or datetime.now(timezone.utc).isoformat(); message=f'AUTONOMOUS DRIVER ALERT: {kind}. {details}. Time: {timestamp}. Please check on the driver.'; key=f'{number}:{kind.lower()}'; now=datetime.now(timezone.utc).timestamp()
+    with _lock:
+        if now-_last.get(key,0)<COOLDOWN: print('[INFO] Emergency alert cooldown active for '+kind,flush=True); return
+        _last[key]=now
+    def send():
+        sender=os.getenv('TWILIO_PHONE_NUMBER','').strip()
+        try: _post('Messages.json',{'To':number,'From':sender,'Body':message}); print('[INFO] Emergency SMS submitted to '+number,flush=True)
+        except Exception as exc: print('[ERROR] SMS failed: '+str(exc),flush=True)
+        spoken='AUTONOMOUS driver safety alert. '+kind+'. '+details+'. Please check on the driver.'
+        twiml='<Response><Say>'+spoken.replace('&','and').replace('<','').replace('>','')+'</Say></Response>'
+        try: _post('Calls.json',{'To':number,'From':sender,'Twiml':twiml}); print('[INFO] Emergency call submitted to '+number,flush=True)
+        except Exception as exc: print('[ERROR] Call failed: '+str(exc),flush=True)
+    _pool.submit(send)
+
+
+
+==================== server/config.py ====================
+"""Central configuration for the AUTONOMOUS monitoring server.
+
+Every tunable lives here so the capture, detection and streaming modules never
+hard-code magic numbers. Values can be overridden with environment variables,
+which is what makes the server usable on a laptop webcam, a DroidCam phone and
+a Raspberry Pi without editing code.
+"""
+
+import os
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+FACE_MODEL_PATH = PROJECT_ROOT / "Function_Tests" / "face_landmarker.task"
+YOLO_MODEL_PATH = PROJECT_ROOT / "yolo11n.pt"
+SAMPLE_VIDEO_PATH = PROJECT_ROOT / "Function_Tests" / "test.mp4"
+HISTORY_DB_PATH = Path(
+    os.environ.get(
+        "AUTONOMOUS_HISTORY_DB",
+        PROJECT_ROOT / "data" / "monitoring_history.sqlite3",
+    )
+)
+
+FRAME_WIDTH = 960
+FRAME_HEIGHT = 540
+TARGET_FPS = 24
+JPEG_QUALITY = 80
+STREAM_INTERVAL_SECONDS = 1.0 / TARGET_FPS
+
+# Detection thresholds (unchanged from the original engine).
+EYE_THRESHOLD = 0.18
+EYE_CLOSED_SECONDS = 2.0
+MOUTH_THRESHOLD = 0.35
+YAWN_SECONDS = 1.0
+YAW_THRESHOLD = 20.0
+PITCH_THRESHOLD = 15.0
+DISTRACTION_SECONDS = 2.5
+PHONE_CONFIDENCE = 0.35
+PHONE_CLASS_ID = 67
+PHONE_EVERY_N_FRAMES = 4
+
+# A detected condition must persist this long before it is reported to clients.
+EVENT_MIN_DURATION_SECONDS = 5.0
+DROWSY_EVENT_DURATION = 5.0
+EVENT_COOLDOWN_SECONDS = 10.0
+
+# Colours are BGR because OpenCV draws in BGR.
+GREEN = (70, 220, 100)
+MESH_COLOR = (50, 225, 50)
+WHITE = (245, 245, 245)
+RED = (40, 40, 255)
+AMBER = (30, 175, 250)
+DARK = (18, 24, 28)
+MUTED = (150, 165, 180)
+
+# DroidCam exposes the phone camera as an MJPEG HTTP endpoint on port 4747.
+DROIDCAM_PORT = 4747
+DROIDCAM_VIDEO_PATH = "/video"
+DEFAULT_DROIDCAM_HOST = "192.168.137.252"
+
+# Local camera indexes are probed in this order when no explicit source is set.
+WEBCAM_INDEXES = (0, 1, 2)
+WEBCAM_BACKENDS = ("CAP_DSHOW", "CAP_MSMF", "CAP_ANY")
+EXTERNAL_MONITOR_MODE = os.environ.get(
+    "AUTONOMOUS_EXTERNAL_MONITOR", ""
+).strip().lower() in {"1", "true", "yes", "on"}
+
+# How long a source may stay silent before it is considered dead and reopened.
+CAMERA_STALL_SECONDS = 3.0
+RECONNECT_DELAY_SECONDS = 2.0
+WARMUP_READ_ATTEMPTS = 15
+
+
+def _env_float(name, default):
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name, default):
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def explicit_camera_source():
+    """Return the operator-specified camera source, or None.
+
+    Accepts a webcam index ("0"), a video file ("C:/clips/test.mp4"), an HTTP
+    MJPEG endpoint ("http://192.168.137.2:4747/video") or a DroidCam host
+    ("192.168.137.2") which is expanded into its MJPEG URL.
+    """
+    raw = os.environ.get("AUTONOMOUS_CAMERA", "").strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return {"kind": "webcam", "index": int(raw)}
+    lowered = raw.lower()
+    if lowered.startswith("http://") or lowered.startswith("https://"):
+        return {"kind": "http", "url": raw}
+    if lowered.startswith("rtsp://"):
+        return {"kind": "http", "url": raw}
+    if Path(raw).is_file():
+        return {"kind": "file", "path": raw}
+    # A bare host resolves to the DroidCam endpoint.
+    return {"kind": "http", "url": droidcam_url(raw)}
+
+
+def droidcam_url(host):
+    return f"http://{host}:{DROIDCAM_PORT}{DROIDCAM_VIDEO_PATH}"
+
+
+def droidcam_candidates():
+    """Ordered DroidCam endpoints to try automatically."""
+    candidates = []
+    configured = os.environ.get("DROIDCAM_URL", "").strip()
+    if configured:
+        candidates.append(configured)
+    host = os.environ.get("DROIDCAM_HOST", "").strip()
+    if host:
+        candidates.append(droidcam_url(host))
+    candidates.append(droidcam_url(DEFAULT_DROIDCAM_HOST))
+    seen = set()
+    unique = []
+    for candidate in candidates:
+        if candidate not in seen:
+            seen.add(candidate)
+            unique.append(candidate)
+    return unique
+
+
+MAX_FRAME_AGE_SECONDS = _env_float("AUTONOMOUS_MAX_FRAME_AGE", 5.0)
+HEALTH_POLL_HINT_SECONDS = 2.0
+
+# Optional Raspberry Pi hardware outputs.
+# Enable with AUTONOMOUS_BUZZER_ENABLED=1 in the Pi environment.
+BUZZER_PINS = (
+    _env_int("AUTONOMOUS_BUZZER_1_PIN", 26),
+    _env_int("AUTONOMOUS_BUZZER_2_PIN", 16),
+    _env_int("AUTONOMOUS_BUZZER_3_PIN", 23),
+)
+RGB_LED_PINS = (
+    _env_int("AUTONOMOUS_LED_RED_PIN", 17),
+    _env_int("AUTONOMOUS_LED_GREEN_PIN", 27),
+    _env_int("AUTONOMOUS_LED_BLUE_PIN", 22),
+)
+
+
+
+==================== server/worker.py ====================
+"""Private camera capture and AI analysis; frames are never streamed."""
+import threading, time
+from datetime import datetime, timezone
+from . import camera, config, events
+from .updated_detector import DriverDetector
+_state_lock=threading.Lock()
+_state={"camera_online":False,"source":"not connected","detail":"Waiting for capture thread.","fps":0.0}
+def get_runtime_state():
+    with _state_lock: return dict(_state)
+def _set_state(**values):
+    with _state_lock: _state.update(values)
+class CaptureWorker(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True,name="capture"); self._stop_event=threading.Event(); self._lock=threading.Lock(); self._frame=None; self._frame_sequence=0
+    def stop(self): self._stop_event.set()
+    def latest(self):
+        with self._lock: return None if self._frame is None else self._frame.copy()
+    def latest_with_sequence(self):
+        with self._lock:
+            return (None if self._frame is None else self._frame.copy(), self._frame_sequence)
+    def _clear_frame(self):
+        with self._lock: self._frame=None
+    def run(self):
+        while not self._stop_event.is_set():
+            source=camera.open_first_available(lambda label: print("[INFO] Trying camera source: "+label,flush=True))
+            if source is None:
+                self._clear_frame()
+                _set_state(camera_online=False,source="no source",detail="No camera produced a usable image. Check permissions/privacy shutter and verify that the camera is not returning a black frame."); self._stop_event.wait(config.RECONNECT_DELAY_SECONDS); continue
+            _set_state(camera_online=True,source=source.label,detail=source.detail)
+            print("[INFO] Camera active for local AI processing only: "+source.label,flush=True)
+            last=time.perf_counter()
+            try:
+                while not self._stop_event.is_set():
+                    ok,frame=source.read(); now=time.perf_counter()
+                    if not ok or frame is None:
+                        if now-last>config.CAMERA_STALL_SECONDS: break
+                        time.sleep(.05); continue
+                    last=now
+                    with self._lock:
+                        self._frame=frame
+                        self._frame_sequence+=1
+            finally:
+                source.release()
+                self._clear_frame()
+            _set_state(camera_online=False,detail="Camera stopped sending frames. Reconnecting..."); self._stop_event.wait(config.RECONNECT_DELAY_SECONDS)
+class AnalysisWorker(threading.Thread):
+    def __init__(self,capture,on_event=None,enable_phone=True):
+        super().__init__(daemon=True,name="analysis"); self._capture=capture; self._stop_event=threading.Event(); self._on_event=on_event; self._enable_phone=enable_phone; self._detector=None; self._ready=threading.Event(); self._fps=0.0
+    @property
+    def ready(self): return self._ready.is_set()
+    def stop(self): self._stop_event.set()
+    def _emit_status(self, detection_status, camera_active):
+        if self._on_event is None:
+            return
+        self._on_event({
+            "type":"monitoring_update",
+            "face_detected":False,
+            "face_box":None,
+            "face_confidence":None,
+            "eye_landmarks_available":False,
+            "left_ear":None,
+            "right_ear":None,
+            "eye_signal":None,
+            "ear":None,
+            "eye_closure_duration":0.0,
+            "drowsiness_detected":False,
+            "distraction_detected":False,
+            "head_pose":None,
+            "camera_active":camera_active,
+            "timestamp":datetime.now(timezone.utc).isoformat().replace("+00:00","Z"),
+            "detection_status":detection_status,
+        })
+    def run(self):
+        self._detector=DriverDetector(use_phone_model=self._enable_phone)
+        try: loaded=self._detector.load()
+        except Exception as exc:
+            print("[ERROR] Could not load AI models: "+repr(exc),flush=True)
+            self._emit_status("model_error",get_runtime_state()["camera_online"])
+            return
+        if not loaded:
+            _set_state(detail="Face model missing at Function_Tests/face_landmarker.task"); print("[ERROR] Face landmarker model not found.",flush=True)
+            self._emit_status("model_error",get_runtime_state()["camera_online"])
+            return
+        self._ready.set(); print("[INFO] AI models ready. No video is streamed or stored.",flush=True); previous=time.perf_counter()
+        last_status_emit=0.0
+        last_frame_sequence=-1
+        try:
+            while not self._stop_event.is_set():
+                frame, frame_sequence=self._capture.latest_with_sequence()
+                if frame is None:
+                    now=time.perf_counter()
+                    if now-last_status_emit>=0.5:
+                        self._emit_status("camera_offline",False)
+                        last_status_emit=now
+                    time.sleep(.05); continue
+                if frame_sequence == last_frame_sequence:
+                    time.sleep(.002); continue
+                last_frame_sequence=frame_sequence
+                try: result=self._detector.process(frame)
+                except Exception as exc:
+                    print("[WARN] Detection/model error: "+repr(exc),flush=True)
+                    now=time.perf_counter()
+                    if now-last_status_emit>=0.5:
+                        self._emit_status("model_error",True)
+                        last_status_emit=now
+                    time.sleep(.05); continue
+                if not result.found_face or result.eye_status.startswith("OPEN"):
+                    events.clear_latest_event()
+                now=time.perf_counter(); delta=now-previous; previous=now
+                if delta>0:
+                    instant=1/delta; self._fps=instant if not self._fps else self._fps*.85+instant*.15; _set_state(fps=round(self._fps,1))
+                if self._on_event:
+                    for event in result.events: self._on_event(event)
+                time.sleep(.005)
+        finally: self._detector.close()
+
+
+
+==================== requirements.txt ====================
+opencv-python
+mediapipe
+numpy
+scikit-learn
+ultralytics
+pyserial
+fastapi
+uvicorn[standard]
+python-dotenv
+psutil
+zeroconf
+gpiozero
+
+
+
+==================== .env.example ====================
+# Twilio credentials required for SMS and voice calls
+TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+TWILIO_AUTH_TOKEN=your_twilio_auth_token
+TWILIO_PHONE_NUMBER=+1xxxxxxxxxx
+AUTONOMOUS_ALERT_COOLDOWN=300

@@ -9,7 +9,7 @@ import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
-from . import config, notifications
+from . import config, hardware, notifications
 from .history_store import EventStore
 
 _event_store = EventStore()
@@ -241,6 +241,11 @@ def broadcast(event, source="internal"):
                 "timestamp": payload["timestamp"],
                 "detection_status": payload.get("detection_status", "monitoring"),
             }
+            hardware.update_alert(
+                drowsiness=drowsiness_detected,
+                distraction=distraction_detected,
+                phone=phone_detected,
+            )
             _history.append(dict(payload))
             _prune_history()
         elif payload.get("type") in ("detection_alert", "detection_confirmed"):

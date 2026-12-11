@@ -441,6 +441,7 @@ class DriverDetector:
 
     # -- phone detection ------------------------------------------------
     def _detect_phone(self, frame, result):
+        """Run YOLO ONNX inference and detect COCO class 67: cell phone."""
         if self._phone_model is None:
             if self._use_phone_model:
                 raise RuntimeError("Phone detector was enabled but not loaded.")
@@ -448,6 +449,7 @@ class DriverDetector:
             self._phone_confidence = None
             self._phone_box = None
             return
+
         if self._frame_count % config.PHONE_EVERY_N_FRAMES != 0:
             result.phone_detected = self._phone_detected
             result.phone_confidence = self._phone_confidence
@@ -460,7 +462,7 @@ class DriverDetector:
             else:
                 detection = self._detect_phone_ultralytics(frame)
         except Exception as exc:
-            print("[WARN] Phone detector error: " + repr(exc), flush=True)
+            print("[WARN] ONNX phone detector error:", repr(exc), flush=True)
             result.phone_detected = self._phone_detected
             result.phone_confidence = self._phone_confidence
             result.phone_box = self._phone_box
@@ -469,6 +471,7 @@ class DriverDetector:
         self._phone_detected = detection is not None
         self._phone_confidence = detection[0] if detection else None
         self._phone_box = detection[1] if detection else None
+
         result.phone_detected = self._phone_detected
         result.phone_confidence = self._phone_confidence
         result.phone_box = self._phone_box

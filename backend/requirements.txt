@@ -1,6 +1,6 @@
-opencv-python
-mediapipe
-numpy
+opencv-contrib-python>=4.10,<5
+mediapipe>=0.10,<2
+numpy>=1.26,<2.3
 scikit-learn
 ultralytics
 pyserial

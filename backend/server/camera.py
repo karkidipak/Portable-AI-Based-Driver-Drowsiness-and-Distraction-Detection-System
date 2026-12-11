@@ -92,6 +92,80 @@ class WebcamSource(CameraSource):
             self._cap = None
 
 
+class Picamera2Source(CameraSource):
+    """Raspberry Pi CSI camera capture through the supported Picamera2 API."""
+
+    label = "Picamera2"
+
+    def __init__(self):
+        self._camera = None
+
+    def open(self):
+        try:
+            from picamera2 import Picamera2
+        except ImportError:
+            self.detail = "Picamera2 is not installed"
+            print("[WARN] Picamera2 is unavailable; trying other camera sources.", flush=True)
+            return False
+
+        try:
+            self._camera = Picamera2()
+            camera_config = self._camera.create_video_configuration(
+                main={
+                    "size": (config.FRAME_WIDTH, config.FRAME_HEIGHT),
+                    "format": "RGB888",
+                },
+                buffer_count=2,
+                queue=False,
+                controls={"FrameRate": config.TARGET_FPS},
+            )
+            self._camera.configure(camera_config)
+            self._camera.start()
+            time.sleep(0.5)
+            for _ in range(config.WARMUP_READ_ATTEMPTS):
+                ok, frame = self.read()
+                if ok:
+                    self.detail = "streaming"
+                    return True
+                time.sleep(0.08)
+        except (OSError, RuntimeError) as exc:
+            self.detail = "Picamera2 could not start: " + str(exc)
+            print("[WARN] " + self.detail + "; trying other camera sources.", flush=True)
+            self.release()
+            return False
+
+        self.detail = "Picamera2 started but produced no usable frames"
+        self.release()
+        return False
+
+    def read(self):
+        if self._camera is None:
+            return False, None
+        try:
+            frame = self._camera.capture_array("main")
+        except (OSError, RuntimeError):
+            return False, None
+        if frame is None or frame.size == 0:
+            return False, None
+        frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        if not has_visual_signal(frame):
+            return False, None
+        return True, frame
+
+    def release(self):
+        if self._camera is not None:
+            camera = self._camera
+            self._camera = None
+            try:
+                camera.stop()
+            except (OSError, RuntimeError) as exc:
+                print("[WARN] Picamera2 stop failed: " + str(exc), flush=True)
+            try:
+                camera.close()
+            except (OSError, RuntimeError) as exc:
+                print("[WARN] Picamera2 close failed: " + str(exc), flush=True)
+
+
 def has_visual_signal(frame):
     """Reject black/noise-only frames while accepting dim but visible scenes."""
     mean, deviation = _frame_luminance_stats(frame)
@@ -237,6 +311,9 @@ def _candidate_sources():
         elif kind == "file":
             yield VideoFileSource(explicit["path"])
         return
+
+    if config.IS_RASPBERRY_PI_ARM64:
+        yield Picamera2Source()
 
     for index in config.WEBCAM_INDEXES:
         for backend_name in config.WEBCAM_BACKENDS:

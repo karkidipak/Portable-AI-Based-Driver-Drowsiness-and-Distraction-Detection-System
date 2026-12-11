@@ -18,11 +18,36 @@ This repository now includes a laptop/phone-camera software prototype. It is int
 Use a supported Python version for the installed MediaPipe release. If installation fails, use Python 3.11 in a fresh virtual environment.
 
 ```powershell
+Set-Location .\backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+Set-Location ..
 ```
+
+For an actual face-image smoke test and the backend test suite:
+
+```powershell
+$env:AUTONOMOUS_FACE_TEST_IMAGE = "C:\path\to\licensed-face.jpg"
+Push-Location .\backend
+python -m unittest Function_Tests.test_rpi_compat -v
+python -m unittest discover -s Function_Tests -p "test_*.py" -v
+Pop-Location
+```
+
+The Windows backend continues using MediaPipe FaceLandmarker and the existing
+YOLO `.pt` model. Model paths can be overridden with the `AUTONOMOUS_*_MODEL`
+environment variables; relative values resolve from the backend project
+directory.
+
+### Raspberry Pi 4
+
+The ARM64 backend uses OpenCV YuNet plus its 68-point FacemarkKazemi model and
+OpenCV DNN for the included YOLO11n ONNX phone model. It does not import
+MediaPipe on Linux ARM64. See the [Raspberry Pi installation guide](RASPBERRY_PI_INSTALL.md)
+for Debian/Raspberry Pi OS requirements, exact commands, model licenses, and
+test instructions.
 
 ### FastAPI dashboard backend
 
@@ -82,12 +107,9 @@ If the phone is exposed as a network stream, pass its stream URL:
 ```powershell
 python src/main.py --camera "http://PHONE_STREAM_URL"
 ```
-To run without the YOLO phone model:
-```powershell
-python src/main.py --camera 0 --no-phone
-```
-
-The first YOLO run may download `yolov8n.pt`, requiring internet access. Phone detection can be slow on a CPU and can miss phones; it detects a phone object, not whether the driver is using it.
+The backend's included `models/yolo11n.onnx` and root `yolo11n.pt` are used
+locally without downloading weights at startup. Phone detection can miss phones;
+it detects a phone object, not whether the driver is using it.
 
 ### Controls
 - `q`: quit

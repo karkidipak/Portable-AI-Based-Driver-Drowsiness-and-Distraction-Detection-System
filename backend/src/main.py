@@ -6,7 +6,7 @@ with the MediaPipe package used in the Python 3.13 environment.
 Run from the project root with: python src/main.py
 """
 
-import math
+import math   
 import os
 import sys
 from pathlib import Path

@@ -11,10 +11,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import cv2
-import mediapipe as mp
 import numpy as np
 
-from . import config, geometry
+from . import config, face_backends, geometry
 
 
 @dataclass
@@ -46,6 +45,8 @@ class DriverDetector:
     def __init__(self, use_phone_model=True):
         self._face_model = None
         self._phone_model = None
+        self._phone_model_kind = None
+        self._landmark_topology = None
         self._use_phone_model = use_phone_model
         self._frame_count = 0
         self._last_timestamp_ms = -1
@@ -76,38 +77,63 @@ class DriverDetector:
     # -- lifecycle ------------------------------------------------------
     def load(self):
         """Create the models. Returns True when the face model is usable."""
-        if not config.FACE_MODEL_PATH.is_file():
-            return False
-
-        vision = mp.tasks.vision
-        options = vision.FaceLandmarkerOptions(
-            base_options=mp.tasks.BaseOptions(model_asset_path=str(config.FACE_MODEL_PATH)),
-            running_mode=vision.RunningMode.VIDEO,
-            num_faces=1,
-            min_face_detection_confidence=0.35,
-            min_face_presence_confidence=0.35,
-            min_tracking_confidence=0.35,
+        face_model = face_backends.create_backend()
+        try:
+            face_model.load()
+        except Exception:
+            face_model.close()
+            raise
+        self._face_model = face_model
+        self._landmark_topology = self._face_model.topology
+        print(
+            "[INFO] Face detector active: " + self._face_model.name,
+            flush=True,
         )
-        self._face_model = vision.FaceLandmarker.create_from_options(options)
 
         if self._use_phone_model:
-            self._load_phone_model()
+            try:
+                self._load_phone_model()
+            except Exception:
+                self._face_model.close()
+                self._face_model = None
+                raise
+        else:
+            print("[WARN] Phone detector explicitly disabled.", flush=True)
         return True
 
     def _load_phone_model(self):
-        if not config.YOLO_MODEL_PATH.is_file():
-            return
-        try:
+        model_path = config.phone_model_path()
+        if not model_path.is_file():
+            raise FileNotFoundError(
+                f"Phone detector model not found: {model_path}. "
+                "Provide the YOLO11n ONNX model on Raspberry Pi."
+            )
+        if model_path.suffix.lower() == ".onnx":
+            cv2.setNumThreads(config.OPENCV_THREADS)
+            self._phone_model = cv2.dnn.readNetFromONNX(str(model_path))
+            self._phone_model.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            self._phone_model.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+            self._phone_model_kind = "opencv_dnn_onnx"
+        else:
             from ultralytics import YOLO
 
-            self._phone_model = YOLO(str(config.YOLO_MODEL_PATH))
-        except Exception:
-            self._phone_model = None
+            self._phone_model = YOLO(str(model_path))
+            self._phone_model_kind = "ultralytics"
+        print(
+            "[INFO] Phone detector active: YOLO11n "
+            + self._phone_model_kind
+            + " (COCO class "
+            + str(config.PHONE_CLASS_ID)
+            + ")",
+            flush=True,
+        )
 
     def close(self):
         if self._face_model is not None:
             self._face_model.close()
             self._face_model = None
+        self._phone_model = None
+        self._phone_model_kind = None
 
     @staticmethod
     def _enhance_low_light(frame):
@@ -138,32 +164,20 @@ class DriverDetector:
 
         frame = self._enhance_low_light(frame)
         height, width = frame.shape[:2]
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
         timestamp_ms = int((time.perf_counter() - self._start) * 1000)
         timestamp_ms = max(timestamp_ms, self._last_timestamp_ms + 1)
         self._last_timestamp_ms = timestamp_ms
 
-        found = self._face_model.detect_for_video(mp_image, timestamp_ms)
-        result.faces_detected = len(found.face_landmarks)
-        result.found_face = result.faces_detected > 0
+        observation = self._face_model.detect(frame, timestamp_ms)
+        points = observation.points
+        result.found_face = observation.face_box is not None
+        result.faces_detected = int(result.found_face)
+        result.face_box = observation.face_box
+        result.face_confidence = observation.confidence
 
-        if result.found_face:
-            landmarks = found.face_landmarks[0]
-            points = [(p.x * width, p.y * height) for p in landmarks]
-            result.face_box = (
-                max(0, min(width - 1, int(min(point[0] for point in points)))),
-                max(0, min(height - 1, int(min(point[1] for point in points)))),
-                max(0, min(width - 1, int(max(point[0] for point in points)))),
-                max(0, min(height - 1, int(max(point[1] for point in points)))),
-            )
-            eye_indices = (
-                *geometry.LEFT_EYE_CORNERS,
-                *(index for pair in geometry.LEFT_EYE_LIDS for index in pair),
-                *geometry.RIGHT_EYE_CORNERS,
-                *(index for pair in geometry.RIGHT_EYE_LIDS for index in pair),
-            )
+        if result.found_face and points:
+            eye_indices = geometry.eye_landmark_indices(self._landmark_topology)
             result.eye_landmarks_available = len(points) > max(eye_indices) and all(
                 np.isfinite(points[index]).all() for index in eye_indices
             )
@@ -270,15 +284,17 @@ class DriverDetector:
             self._eyes_closed_since = None
             self._eye_closure_episode_id = None
             self._reset_drowsy_episode()
-        if len(points) > max(geometry.MOUTH_CORNERS + tuple(
-            index for pair in geometry.MOUTH_LIPS for index in pair
-        )):
+        mouth_indices = geometry.mouth_landmark_indices(self._landmark_topology)
+        if len(points) > max(mouth_indices):
             self._analyse_mouth(points, now, result)
-        if len(points) > max(geometry.MODEL_LANDMARK_INDICES):
+        pose_indices = geometry.head_pose_landmark_indices(self._landmark_topology)
+        if len(points) > max(pose_indices):
             self._analyse_head(points, width, height, now, result)
 
     def _analyse_eyes(self, points, now, result):
-        left_ratio, right_ratio = geometry.eye_ratios(points)
+        left_ratio, right_ratio = geometry.eye_ratios(
+            points, self._landmark_topology
+        )
         result.left_ear = round(float(left_ratio), 4) if np.isfinite(left_ratio) else None
         result.right_ear = round(float(right_ratio), 4) if np.isfinite(right_ratio) else None
         ratio = (left_ratio + right_ratio) / 2.0
@@ -316,7 +332,7 @@ class DriverDetector:
             result.alerts.append("POSSIBLE DROWSINESS")
 
     def _analyse_mouth(self, points, now, result):
-        ratio = geometry.mouth_ratio(points)
+        ratio = geometry.mouth_ratio(points, self._landmark_topology)
         if ratio <= config.MOUTH_THRESHOLD:
             self._mouth_open_since = None
             result.mouth_status = f"NORMAL {ratio:.2f}"
@@ -344,7 +360,9 @@ class DriverDetector:
             )
 
     def _analyse_head(self, points, width, height, now, result):
-        yaw, pitch = geometry.head_pose(points, width, height)
+        yaw, pitch = geometry.head_pose(
+            points, width, height, self._landmark_topology
+        )
         if yaw is None:
             result.head_status = "NOT TRACKED"
             result.head_pose = None
@@ -424,6 +442,8 @@ class DriverDetector:
     # -- phone detection ------------------------------------------------
     def _detect_phone(self, frame, result):
         if self._phone_model is None:
+            if self._use_phone_model:
+                raise RuntimeError("Phone detector was enabled but not loaded.")
             self._phone_detected = False
             self._phone_confidence = None
             self._phone_box = None
@@ -435,29 +455,16 @@ class DriverDetector:
             return
 
         try:
-            predictions = self._phone_model.predict(
-                frame, verbose=False, conf=config.PHONE_CONFIDENCE, imgsz=640
-            )
+            if self._phone_model_kind == "opencv_dnn_onnx":
+                detection = self._detect_phone_onnx(frame)
+            else:
+                detection = self._detect_phone_ultralytics(frame)
         except Exception as exc:
             print("[WARN] Phone detector error: " + repr(exc), flush=True)
             result.phone_detected = self._phone_detected
             result.phone_confidence = self._phone_confidence
             result.phone_box = self._phone_box
             return
-
-        detection = None
-        if predictions and predictions[0].boxes is not None:
-            for box in predictions[0].boxes:
-                if int(box.cls[0].item()) != config.PHONE_CLASS_ID:
-                    continue
-                confidence = float(box.conf[0].item())
-                if confidence < config.PHONE_CONFIDENCE:
-                    continue
-                detection = (
-                    confidence,
-                    tuple(int(v) for v in box.xyxy[0].tolist()),
-                )
-                break
 
         self._phone_detected = detection is not None
         self._phone_confidence = detection[0] if detection else None
@@ -468,6 +475,79 @@ class DriverDetector:
 
         if result.phone_detected:
             result.alerts.append("PHONE DETECTED")
+
+    def _detect_phone_ultralytics(self, frame):
+        predictions = self._phone_model.predict(
+            frame,
+            verbose=False,
+            conf=config.PHONE_CONFIDENCE,
+            imgsz=config.PHONE_IMAGE_SIZE,
+            device="cpu",
+            max_det=20,
+        )
+        if not predictions or predictions[0].boxes is None:
+            return None
+
+        detections = []
+        for box in predictions[0].boxes:
+            if int(box.cls[0].item()) != config.PHONE_CLASS_ID:
+                continue
+            detections.append(
+                (
+                    float(box.conf[0].item()),
+                    tuple(int(v) for v in box.xyxy[0].tolist()),
+                )
+            )
+        return max(detections, default=None, key=lambda detection: detection[0])
+
+    def _detect_phone_onnx(self, frame):
+        height, width = frame.shape[:2]
+        size = config.PHONE_ONNX_INPUT_SIZE
+        scale = min(size / width, size / height)
+        resized_width = int(round(width * scale))
+        resized_height = int(round(height * scale))
+        resized = cv2.resize(frame, (resized_width, resized_height))
+        pad_x = (size - resized_width) // 2
+        pad_y = (size - resized_height) // 2
+        canvas = np.full((size, size, 3), 114, dtype=np.uint8)
+        canvas[pad_y:pad_y + resized_height, pad_x:pad_x + resized_width] = resized
+        blob = cv2.dnn.blobFromImage(
+            canvas, 1.0 / 255.0, (size, size), swapRB=True, crop=False
+        )
+        self._phone_model.setInput(blob)
+        output = np.asarray(self._phone_model.forward())
+        while output.ndim > 2:
+            output = output[0]
+        if output.ndim != 2:
+            raise ValueError(f"Unexpected YOLO ONNX output shape: {output.shape}")
+        if output.shape[0] < output.shape[1]:
+            output = output.T
+        if output.shape[1] <= config.PHONE_CLASS_ID + 4:
+            raise ValueError(f"YOLO ONNX output has no phone class: {output.shape}")
+
+        candidates = []
+        for row in output:
+            if row.shape[0] == 85:
+                confidence = float(row[4]) * float(row[5 + config.PHONE_CLASS_ID])
+            else:
+                confidence = float(row[4 + config.PHONE_CLASS_ID])
+            if confidence < config.PHONE_CONFIDENCE:
+                continue
+
+            center_x, center_y, box_width, box_height = row[:4]
+            x1 = int((center_x - box_width / 2 - pad_x) / scale)
+            y1 = int((center_y - box_height / 2 - pad_y) / scale)
+            x2 = int((center_x + box_width / 2 - pad_x) / scale)
+            y2 = int((center_y + box_height / 2 - pad_y) / scale)
+            x1 = max(0, min(width - 1, x1))
+            y1 = max(0, min(height - 1, y1))
+            x2 = max(0, min(width - 1, x2))
+            y2 = max(0, min(height - 1, y2))
+            candidates.append((confidence, (x1, y1, x2, y2)))
+
+        if not candidates:
+            return None
+        return max(candidates, key=lambda detection: detection[0])
 
     @staticmethod
     def _cooldown_passed(last_emit, now):
